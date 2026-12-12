@@ -5,11 +5,28 @@ import hmac
 import http.client
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from urllib.parse import quote, urlsplit
 
 from server import PolicyError, Store
+
+
+def credential_routing(entry):
+    if entry.get("disabled") is True:
+        return {"status": "disabled", "blocked": True}
+    message = str(entry.get("status_message") or "")
+    if entry.get("requires_sign_in") is True or re.search(r"\binvalid[ _-]grant\b", message, re.IGNORECASE):
+        return {"status": "reauthorize", "blocked": True}
+    retry = entry.get("next_retry_after")
+    if entry.get("unavailable") is True and (entry.get("cooldowns") or retry):
+        return {"status": "cooldown", "blocked": True, "retry_at": retry}
+    if entry.get("unavailable") is True or entry.get("status") == "error":
+        return {"status": "unavailable", "blocked": True}
+    if entry.get("unavailable") is False and entry.get("status") == "active":
+        return {"status": "available", "blocked": False}
+    return {"status": "unknown"}
 
 
 def scope_quota(snapshot, allowed_ids):
@@ -45,6 +62,7 @@ class Backend:
         self.refresh_lock = threading.Lock()
         self.updated = 0
         self.client_keys, self.accounts, self.models = {}, [], {}
+        self.routing = {}
         self.c = json.loads(Path(config["observer_config"]).read_text())
         base = urlsplit(self.c["cpa_base_url"])
         if base.scheme != "http" or base.hostname not in ("127.0.0.1", "localhost", "::1"):
@@ -82,7 +100,7 @@ class Backend:
             raise RuntimeError("Invalid CPA client key inventory")
         files = self.rpc("/v8/management/credentials").get("files", [])
         helpers = {v["credential"] for v in self.c.get("quota_bindings", {}).values()}
-        accounts, catalog, owners = [], {}, {}
+        accounts, catalog, owners, routing = [], {}, {}, {}
         for entry in files:
             models = self.rpc("/v8/management/credentials/models?name=" + quote(entry["name"]))["models"]
             if not entry.get("disabled", True):
@@ -93,6 +111,7 @@ class Backend:
                 continue
             # Only logical inference credentials appear in the ACL.
             identity = "account-" + self.identity("account", entry["auth_index"])[:12]
+            routing[identity] = credential_routing(entry)
             prefix = "acl-" + identity.removeprefix("account-")
             scoped = {m["id"][len(prefix) + 1:]: m for m in models if m["id"].startswith(prefix + "/")}
             catalog[identity] = scoped
@@ -108,6 +127,7 @@ class Backend:
         with self.lock:
             self.client_keys = {self.identity("client", k): k for k in keys}
             self.accounts, self.models, self.updated = accounts, catalog, time.monotonic()
+            self.routing = routing
 
     def require_fresh(self):
         if time.monotonic() - self.updated > 20:
@@ -164,6 +184,8 @@ class Backend:
         except Exception:
             snapshot = {"accounts": [], "checked_at": None, "query_status": "unavailable", "stale": True}
         by_id = {a["id"]: a for a in snapshot.get("accounts", [])}
+        with self.lock:
+            routing = dict(self.routing)
         for account in accounts:
             item = by_id.get(account["id"], {})
             account.update(windows=item.get("windows", {}), stale=item.get("stale", True),
@@ -171,7 +193,8 @@ class Backend:
                            quota_reason=item.get("reason") or ("observer_unavailable" if snapshot.get("query_status") == "unavailable" else None),
                            retry_at=item.get("retry_at"), next_poll_at=item.get("next_poll_at"),
                            resets=item.get("resets", {"status": "unknown", "grants": []}),
-                           routing=item.get("routing", {}), reset_pending=item.get("reset_pending", False))
+                           routing=routing.get(account["id"], {"status": "unknown"}),
+                           reset_pending=item.get("reset_pending", False))
         return {"accounts": accounts, "checked_at": snapshot.get("checked_at"),
                 "query_status": snapshot.get("query_status", "unknown"), "stale": snapshot.get("stale", True),
                 "poll_seconds": self.c.get("quota_poll_seconds", 60)}

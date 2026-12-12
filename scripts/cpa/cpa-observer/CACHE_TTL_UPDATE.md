@@ -15,6 +15,8 @@ Claude 响应中的 `usage.cache_creation` 分别报告 `ephemeral_5m_input_toke
 
 新增 `cache_ttl` 附表保存分项和当时计算的费用。原 `records` 的 19 列、Key 哈希、记录 ID 和历史金额均保留；旧 observer 仍可读写原表。只持久化数字，不保存请求、回复或图片。
 
+CPA 8.1.1 的[原生队列](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.1/internal/redisqueue/plugin.go)已提供 `tokens.cache_creation_5m_tokens` 和 `tokens.cache_creation_1h_tokens`。新版 observer 同时读取这两个字段和旧补丁格式。仅当分项能与总写入量核对一致时，才按实际时长计价；识别到非零 30 分钟或 12 小时写入时，仍标记时长计费未知。下面的构建步骤仅用于 8.0.42，不要把旧补丁直接套到 8.1.1。
+
 ## API 与显示
 
 - `cache_write_5m_tokens`、`cache_write_1h_tokens`：实际采集的写入量。某期间含缺失记录时，该期间对应分项为 `null`，不能用已知部分冒充完整总量。
