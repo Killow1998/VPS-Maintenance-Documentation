@@ -44,6 +44,24 @@ def count(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def cache_write_split(tokens, total):
+    legacy = tokens.get("cache_creation")
+    if isinstance(legacy, dict) and legacy:
+        split = tuple(count(legacy.get(f"ephemeral_{ttl}_input_tokens")) for ttl in ("5m", "1h"))
+    else:
+        keys = {ttl: f"cache_creation_{ttl}_tokens" for ttl in ("5m", "1h", "30m", "12h")}
+        if not any(key in tokens for key in keys.values()):
+            return (0, 0) if total == 0 else (None, None)
+        # The native queue omits buckets that the upstream did not report.
+        native = {ttl: count(tokens.get(key, 0)) for ttl, key in keys.items()}
+        if native["30m"] != 0 or native["12h"] != 0:
+            return None, None
+        split = native["5m"], native["1h"]
+    if None in split or sum(split) != total:
+        return None, None
+    return split
+
+
 def stamp(value):
     parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     if parsed.tzinfo is None:
@@ -354,14 +372,7 @@ class Store:
                     break
         write_5m = write_1h = None
         if complete:
-            creation = tokens.get("cache_creation")
-            creation = creation if isinstance(creation, dict) else {}
-            write_5m = count(creation.get("ephemeral_5m_input_tokens"))
-            write_1h = count(creation.get("ephemeral_1h_input_tokens"))
-            if write == 0 and not creation:
-                write_5m = write_1h = 0
-            if write_5m is None or write_1h is None or write_5m + write_1h != write:
-                write_5m = write_1h = None
+            write_5m, write_1h = cache_write_split(tokens, write)
         low = high = actual = None
         if complete and price:
             basic = uncached * price["input"] + read * price["cache_read"] + output * price["output"]
