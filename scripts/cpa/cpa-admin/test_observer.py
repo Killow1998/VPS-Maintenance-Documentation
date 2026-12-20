@@ -8,7 +8,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from backend import Backend, scope_quota
+from backend import Backend, credential_routing, scope_quota
 from server import PolicyError
 
 
@@ -110,6 +110,44 @@ class ObserverIntegrationTest(unittest.TestCase):
         self.assertEqual(state['quota']['query_status'], 'unavailable')
         self.assertEqual(state['clients'][0]['usage']['requests'], 2)
         self.assertEqual(state['collection']['collector_status'], 'ok')
+
+    def test_live_routing_is_independent_from_stale_quota(self):
+        self.snapshot["accounts"][0].update(stale=True, status="unavailable", reason="upstream_http_429",
+                                           routing={"blocked": False})
+        self.backend.routing = {
+            "a": credential_routing({"status": "error", "unavailable": True, "cooldowns": [],
+                                      "status_message": "OAuth: invalid grant: private diagnostic"}),
+            "b": credential_routing({"status": "active", "unavailable": False}),
+        }
+        a, b = self.backend.account_quota()["accounts"]
+        self.assertEqual(a["routing"], {"status": "reauthorize", "blocked": True})
+        self.assertEqual(a["quota_reason"], "upstream_http_429")
+        self.assertEqual(a["windows"]["five_hour"]["remaining_percent"], 65)
+        self.assertNotIn("private diagnostic", json.dumps(a))
+        self.assertEqual(b["routing"], {"status": "available", "blocked": False})
+        self.assertNotEqual(self.backend.quota({"a"})["accounts"][0]["routing"], a["routing"])
+        self.assertNotIn("routing", self.backend.store.snapshot()["accounts"][0])
+
+    def test_inventory_routing_change_does_not_rewrite_policy(self):
+        self.backend.c["hmac_secret"] = "test-identity"
+        Path(self.backend.config["observer_config"]).write_text(json.dumps(self.backend.c))
+        entry = {"name": "fixture.json", "provider": "claude", "auth_index": "fixture-index",
+                 "disabled": False, "status": "active", "unavailable": False}
+        identity = "account-" + self.backend.identity("account", entry["auth_index"])[:12]
+        prefix = "acl-" + identity.removeprefix("account-")
+        responses = {
+            "/v8/management/config/access/api-keys": ["fixture-a"],
+            "/v8/management/credentials": {"files": [entry]},
+            "/v8/management/credentials/models?name=fixture.json": {"models": [{"id": prefix + "/model"}]},
+        }
+        self.backend.rpc = lambda path: responses[path]
+        self.backend.refresh()
+        before = self.backend.store.snapshot()
+        self.assertEqual(self.backend.account_quota()["accounts"][0]["routing"]["status"], "available")
+        entry.update(status="error", unavailable=True, status_message="invalid grant (retrying)")
+        self.backend.refresh()
+        self.assertEqual(self.backend.store.snapshot(), before)
+        self.assertEqual(self.backend.account_quota()["accounts"][0]["routing"]["status"], "reauthorize")
 
     def test_usage_failure_is_not_zero_and_does_not_hide_quota(self):
         self.failures.add("/v1/usage?period=1h")

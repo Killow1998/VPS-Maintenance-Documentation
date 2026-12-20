@@ -108,6 +108,38 @@ class StorageTests(unittest.TestCase):
         self.assertIsNone(totals['cache_write_5m_tokens'])
         self.assertEqual(totals['estimated_cost_usd'], totals['estimated_cost_usd_high'])
 
+    def test_811_native_queue_ttl_is_stored_and_priced(self):
+        for index, (fields, expected) in enumerate((
+            ({"cache_creation_5m_tokens": 10}, (10, 0)),
+            ({"cache_creation_1h_tokens": 10}, (0, 10)),
+            ({"cache_creation_5m_tokens": 3, "cache_creation_1h_tokens": 7}, (3, 7)),
+        )):
+            item = event(execution=f"native-ttl-{index}")
+            item["tokens"].update(fields)
+            self.assertEqual(self.store.ingest([item, item]), (1, 0))
+            with self.store.db() as con:
+                self.assertEqual(tuple(con.execute("SELECT cache_write_5m_tokens, cache_write_1h_tokens "
+                                                   "FROM cache_ttl ORDER BY rowid DESC LIMIT 1").fetchone()), expected)
+        totals = self.store.summary(self.store.client("test-key-a"), "all")["totals"]
+        self.assertEqual((totals["cache_write_5m_tokens"], totals["cache_write_1h_tokens"]), (13, 17))
+        self.assertAlmostEqual(totals["estimated_cost_usd"], (3 * (60*2 + 30*.1 + 30*10) + 13*2.5 + 17*4) / 1e6)
+        self.assertEqual(totals["cache_ttl_unknown_requests"], 0)
+
+    def test_native_queue_split_rejects_mismatches_and_unpriced_windows(self):
+        for index, fields in enumerate((
+            {"cache_creation_5m_tokens": 8},
+            {"cache_creation_5m_tokens": True, "cache_creation_1h_tokens": 10},
+            {"cache_creation_5m_tokens": 8, "cache_creation_30m_tokens": 2},
+            {"cache_creation_1h_tokens": 10, "cache_creation_12h_tokens": 1},
+        )):
+            item = event(execution=f"native-invalid-{index}")
+            item["tokens"].update(fields)
+            self.assertEqual(self.store.ingest([item]), (1, 0))
+        totals = self.store.summary(self.store.client("test-key-a"), "all")["totals"]
+        self.assertEqual(totals["cache_ttl_unknown_requests"], 4)
+        self.assertIsNone(totals["cache_write_5m_tokens"])
+        self.assertIsNone(totals["cache_write_1h_tokens"])
+
     def test_old_database_migrates_without_repricing_or_losing_history(self):
         self.store.ingest([event()])
         before = self.store.summary(self.store.client('test-key-a'), 'all')

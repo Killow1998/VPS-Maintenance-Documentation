@@ -1,15 +1,16 @@
 # VPS 部署与维护
 
-在 Vultr 上部署 XBoard 代理订阅或 CPA/Claude 模型网关，并通过终端工具管理用户、查看用量。
+部署和维护 XBoard 代理订阅、Claude 与 OpenAI 模型网关，管理用户并查看用量。
 
-## 两部分
+## 选择服务
 
 | 方案 | 用途 | 文档 |
 | --- | --- | --- |
 | XBoard | 提供 VPN 订阅；管理用户、流量配额和分流规则 | [部署指南](docs/02-xboard-deploy.md) · [运维工具](docs/08-terminal-tool.md) |
 | CPA/Claude | 为 Claude Code 提供 API；管理 API Key，查看模型用量和账户池剩余额度 | [部署指南](docs/09-cpa-claude.md) · [运维工具](scripts/cpa/cpa-tools/README.md) |
+| CPA/OpenAI | 维护 ChatGPT/Codex 账号池、会话分配和上下文压缩 | [构建、升级与验收](docs/11-cpa-openai.md) |
 
-两套服务可独立部署。已有服务器需要修复 PHP 时，使用[现有 VPS 修复指南](docs/07-existing-vps-security-repair.md)。
+各服务可独立部署。已有服务器需要修复 PHP 时，使用[现有 VPS 修复指南](docs/07-existing-vps-security-repair.md)。
 
 Linux TCP 内核漏洞 CVE-2026-98432 的检查、应急缓解与内核更新见[安全维护指南](docs/10-linux-tcp-security.md)。关闭 MPTCP 不等于内核已修复。
 
@@ -89,6 +90,7 @@ XBoard 工具通过 SSH 密钥登录，首页显示全部用户，选中用户�
 | 管理 XBoard | [终端工具](docs/08-terminal-tool.md) |
 | 部署 CPA/Claude | [网关部署与使用](docs/09-cpa-claude.md) |
 | 处理 Linux TCP 内核漏洞 | [MPTCP、过滤与更新验收](docs/10-linux-tcp-security.md) |
+| 维护 CPA/OpenAI | [账号调度、压缩与续接](docs/11-cpa-openai.md) |
 
 ## 参考方案
 

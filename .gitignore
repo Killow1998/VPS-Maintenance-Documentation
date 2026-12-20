@@ -53,8 +53,10 @@ scripts/*
 # Reviewed CPA documentation and source only.
 !docs/09-cpa-claude.md
 !docs/10-linux-tcp-security.md
+!docs/11-cpa-openai.md
 !scripts/cpa/
 scripts/cpa/*
+!scripts/cpa/idle-first-compact-v8.1.32.patch
 !scripts/cpa/cpa-tools/
 scripts/cpa/cpa-tools/*
 !scripts/cpa/cpa-auth/
