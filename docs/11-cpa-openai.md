@@ -1,0 +1,73 @@
+# 11. OpenAI CPA 维护
+
+适用于已独立运行的 ChatGPT/Codex 网关。本文以 `cpa-gpt.service` 为例。先从服务单元确认程序路径和配置文件，和 Claude 网关分开维护。
+
+## 账号怎么分配
+
+下面是定制版 `8.1.32-idle-first.2` 的参考配置。已有服务升级时核对这些字段，保留原配置。
+
+```yaml
+routing:
+  strategy: round-robin
+  session-affinity: true
+  session-affinity-ttl: 1h
+  session-affinity-rebind-on: quota
+```
+
+- 同一会话再次调用同一模型时，优先复用原账号。请求结束后释放并发位置，保留会话绑定。重启会清空内存中的绑定。
+- 新会话优先用空闲账号。全部繁忙时，先选活跃会话最少的账号，再按优先级和轮询选择。流式请求持续占用位置直到流结束。
+- 空闲优先适用于本地轮询、启用会话亲和、候选全为可识别工作区的 Codex Team 账号。混入其他类型的候选时使用原生选择逻辑。
+- 单一 Codex 提供方遇到 `503 server_is_overloaded` 时，在允许重试的范围内优先换工作区。找不到合适的其他工作区时按原策略重试。临时过载只影响本次请求，额度耗尽或授权失效可重新绑定。排查时按 `codex_route` 的 `retry=cross`、`retry=same` 分组，并检查响应是否完成。
+
+## 独立压缩返回 404
+
+客户端仍调用 `POST /v1/responses/compact`。先区分反向代理、本机网关和上游返回的错误。用空请求、不带 Key 访问受保护的接口，应得到 401。只有带鉴权的合成请求才能验证压缩是否可用。
+
+定制版先调用原生压缩接口。对 ChatGPT Codex OAuth 的原生 Responses 请求，只有默认上游压缩路径返回 404 且正文为 `{"detail":"Not Found"}` 时，才尝试用同一账号向 Responses 接口提交历史和 `compaction_trigger`。模型不存在、鉴权失败和限流保留原错误处理。只传父响应 ID 和增量时无法重建完整历史。
+
+兼容路径要求返回一个完整的加密压缩项。普通文本或空压缩结果按失败处理。压缩会消耗模型用量，长历史还会多传输一次。调用方应直接使用压缩输出替换原历史，详见 [OpenAI 压缩指南](https://developers.openai.com/api/docs/guides/compaction/)。
+
+## 从源码构建
+
+在构建机上准备 Git、Go 1.26.10 和 Bash。从本维护仓库根目录执行。以下目标是 Linux x86-64。仅在干净的[上游源码](https://github.com/router-for-me/CLIProxyAPI/tree/bdfbde680ea9ab11d8d8565cf4dc451234caea05)上应用一次[累计补丁](../scripts/cpa/idle-first-compact-v8.1.32.patch)，其中已包含调度、跨工作区重试、压缩兼容和回归测试。
+
+```bash
+(
+  set -eu
+  patch="$PWD/scripts/cpa/idle-first-compact-v8.1.32.patch"
+  echo "e3c76523f19a52a1607130813c50fa4096a1924c4740785b30e68a0c4c408549  $patch" | sha256sum -c -
+  build=$(mktemp -d)
+  echo "构建目录：$build"
+  git clone --no-checkout https://github.com/router-for-me/CLIProxyAPI.git "$build"
+  cd "$build"
+  git checkout --detach bdfbde680ea9ab11d8d8565cf4dc451234caea05
+  git apply --check "$patch"
+  git apply --index "$patch"
+  test "$(git write-tree)" = 0b820375ca86c81143ddc7a17029cafa3d1b3dd9
+  export GOWORK=off CGO_ENABLED=0 GOTOOLCHAIN=local
+  go test -mod=readonly -count=1 ./sdk/cliproxy/auth ./internal/runtime/executor ./sdk/api/handlers/openai
+  GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -mod=readonly -trimpath -buildvcs=false \
+    -ldflags '-s -w -X main.Version=8.1.32-idle-first.2 -X main.Commit=bdfbde68-pe3c76523f19a -X main.BuildDate=2026-12-20T05:16:01Z' \
+    -o cli-proxy-api ./cmd/server
+  sha256sum cli-proxy-api
+)
+```
+
+换上游版本时重新核对原生行为和补丁差异，更新版本标识及构建时间，重新测试。直接安装官方程序会丢失定制行为。
+
+## 升级与回滚
+
+1. 在 VPS 上对照 `systemctl show cpa-gpt -p MainPID -p FragmentPath`、`/proc/<PID>/exe` 和磁盘文件，核对架构、版本、SHA-256、属主和权限。记录每个 Key 可见的模型集合及账号启用状态。只在私有目录保存记录。
+2. 将候选程序上传到与目标同一文件系统的独立目录，核对构建机与 VPS 的 SHA-256。检查在途请求、流式响应、WebSocket 和监听队列。无法确认空闲时延后切换。
+3. 用 `cp -a` 备份原程序并校验。让候选文件沿用原属主和模式，切换前再查一次空闲状态与原件哈希。同盘原子替换后只执行 `systemctl restart cpa-gpt.service`。
+4. 核实新 PID、运行文件与磁盘哈希、版本和重启次数。匿名访问模型列表应返回 401，各 Key 的模型集合、账号池、配置及权限应与切换前相同。
+5. 出现回归时，将本次备份复制到同盘临时文件，核对旧版哈希和权限，原子换回，仅重启同一服务并重新验收。保留当前账号、配置和累计用量。
+
+## 验证压缩与续接
+
+先用模拟上游跑调度和错误分支。经授权后才做付费验收：
+
+1. 新建合成会话，在历史首、中、尾各放一个随机值，再更新中间值。将完整历史提交给独立压缩接口。
+2. 检查 HTTP 200、`object=response.compaction` 和有效的加密压缩项。只提交返回的 `output` 和新问题，省略旧 `previous_response_id`，要求复述三个最新值。
+3. 用新响应 ID 增量修改首项，再用下一轮 ID 复查。三次答案都要匹配，且不能出现被替换的值。
+4. 分别记录测试入口、模型、状态、token 用量和校验结果。回环测试只覆盖网关和上游；对外入口和真实客户端需分别验证。

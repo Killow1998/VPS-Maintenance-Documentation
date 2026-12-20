@@ -1,0 +1,924 @@
+diff --git a/internal/runtime/executor/codex_compact_fallback.go b/internal/runtime/executor/codex_compact_fallback.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..602bfefa708d1e56abcc4b2dcbf367ac85cfcf22
+--- /dev/null
++++ b/internal/runtime/executor/codex_compact_fallback.go
+@@ -0,0 +1,75 @@
++package executor
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"strings"
++
++	"github.com/MoeForge/moego/ojson"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func codexCompactRouteMissing(body []byte) bool {
++	var fields map[string]string
++	return json.Unmarshal(body, &fields) == nil && len(fields) == 1 && fields["detail"] == "Not Found"
++}
++
++func codexCompactTriggerInput(payload []byte) []byte {
++	doc := ojson.NewDoc(payload)
++	if doc.Get("previous_response_id").String() != "" || doc.Get("conversation").Exists() {
++		return nil
++	}
++	input := doc.Get("input")
++	switch {
++	case input.Type == ojson.String && strings.TrimSpace(input.String()) != "":
++		if doc.Set("input", []map[string]string{{"type": "message", "role": "user", "content": input.String()}}) != nil {
++			return nil
++		}
++	case input.IsArray():
++		items := input.Array()
++		if len(items) == 0 {
++			return nil
++		}
++		for i, item := range items {
++			if item.Get("type").String() == "compaction_trigger" {
++				if i == len(items)-1 && i > 0 {
++					return payload
++				}
++				return nil
++			}
++		}
++	default:
++		return nil
++	}
++	if doc.SetRaw("input.-1", `{"type":"compaction_trigger"}`) != nil {
++		return nil
++	}
++	return doc.Bytes()
++}
++
++func (e *CodexExecutor) compactViaCodexTrigger(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
++	resp, err := e.executeTurn(ctx, auth, req, opts, nil)
++	if err != nil {
++		return cliproxyexecutor.Response{}, err
++	}
++	doc := ojson.NewDoc(resp.Payload)
++	items := doc.Get("output").Array()
++	if resp.Incomplete || doc.Get("status").String() != "completed" || len(items) != 1 ||
++		items[0].Get("type").String() != "compaction" || items[0].Get("encrypted_content").Type != ojson.String ||
++		strings.TrimSpace(items[0].Get("encrypted_content").String()) == "" {
++		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: "Codex did not return a complete encrypted compaction item"}
++	}
++	envelope := ojson.NewDocString(`{"object":"response.compaction"}`)
++	for _, field := range []string{"id", "created_at", "model", "status", "output", "usage"} {
++		if value := doc.Get(field); value.Exists() {
++			if err := envelope.SetRaw(field, value.Raw); err != nil {
++				return cliproxyexecutor.Response{}, err
++			}
++		}
++	}
++	resp.Payload = envelope.Bytes()
++	resp.Headers = http.Header{"Content-Type": {"application/json"}}
++	return resp, nil
++}
+diff --git a/internal/runtime/executor/codex_compact_fallback_test.go b/internal/runtime/executor/codex_compact_fallback_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..16a842cbd832dd133b8e85de0187b6f78c2d5d5f
+--- /dev/null
++++ b/internal/runtime/executor/codex_compact_fallback_test.go
+@@ -0,0 +1,99 @@
++package executor
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
++)
++
++func TestCodexCompactEndpointFallback(t *testing.T) {
++	const missing = `{"detail":"Not Found"}`
++	const history = `{"model":"gpt-5.4","instructions":"retain codes","input":[{"role":"user","content":"synthetic record"}]}`
++	const result = `{"type":"compaction","id":"cmp_example","encrypted_content":"sealed"}`
++	for _, tc := range []struct {
++		name                  string
++		status                int
++		body, input, output   string
++		wantCalls, wantStatus int
++	}{
++		{"missing", 404, missing, history, result, 2, 200},
++		{"string", 404, missing, `{"model":"gpt-5.4","input":"synthetic record"}`, result, 2, 200},
++		{"native", 200, `{"object":"response.compaction","id":"native","output":[` + result + `]}`, history, "", 1, 200},
++		{"parent_only", 404, missing, `{"model":"gpt-5.4","previous_response_id":"resp_old","input":"delta"}`, "", 1, 404},
++		{"model", 404, `{"error":{"code":"model_not_found"}}`, history, "", 1, 404},
++		{"other_detail", 404, `{"detail":"Not Found","code":"missing_account"}`, history, "", 1, 404},
++		{"unauthorized", 401, missing, history, "", 1, 401},
++		{"forbidden", 403, missing, history, "", 1, 403},
++		{"rate_limit", 429, missing, history, "", 1, 429},
++		{"plain_message", 404, missing, history, `{"type":"message","content":[]}`, 2, 502},
++		{"invalid", 404, missing, history, `{"type":"compaction","encrypted_content":""}`, 2, 502},
++		{"second_missing", 404, missing, history, "", 2, 404},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
++				calls++
++				code, body, kind := tc.status, tc.body, "application/json"
++				if r.Header.Get("Authorization") != "Bearer fake-credential" {
++					t.Error("credential changed")
++				}
++				switch calls {
++				case 1:
++					if r.URL.String() != "https://chatgpt.com/backend-api/codex/responses/compact" {
++						t.Errorf("unexpected path: %s", r.URL.Path)
++					}
++				case 2:
++					if r.URL.Path != "/backend-api/codex/responses" {
++						t.Error("wrong retry route")
++					}
++					b, _ := io.ReadAll(r.Body)
++					items := ojson.GetBytes(b, "input").Array()
++					if len(items) != 2 || !strings.Contains(items[0].Raw, "synthetic record") || items[1].Get("type").String() != "compaction_trigger" || ojson.GetBytes(b, "previous_response_id").Exists() {
++						t.Error("missing or duplicated history / trigger")
++					}
++					if tc.input == history && ojson.GetBytes(b, "instructions").String() != "retain codes" {
++						t.Error("instructions lost")
++					}
++					if tc.output != "" {
++						code, kind = 200, "text/event-stream"
++						body = "data: " + `{"type":"response.completed","response":{"id":"resp_synthetic","object":"response","status":"completed","created_at":1788888888,"model":"gpt-5.4","output":[` + tc.output + `],"usage":{"input_tokens":40,"output_tokens":6,"total_tokens":46}}}` + "\n\n"
++					}
++				default:
++					t.Fatal("extra request")
++				}
++				return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {kind}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
++			})
++			ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", tr)
++			a := &cliproxyauth.Auth{ID: "synthetic", Provider: "codex", Metadata: map[string]any{"access_token": "fake-credential", "account_id": "synthetic"}}
++			resp, err := NewCodexExecutor(&config.Config{}).Execute(ctx, a, cliproxyexecutor.Request{Model: "gpt-5.4", Payload: []byte(tc.input)}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, Alt: "responses/compact", OriginalRequest: []byte(tc.input)})
++			if calls != tc.wantCalls {
++				t.Fatalf("calls=%d, want %d; err=%v", calls, tc.wantCalls, err)
++			}
++			if tc.wantStatus != 200 {
++				e, ok := err.(interface{ StatusCode() int })
++				if !ok || e.StatusCode() != tc.wantStatus {
++					t.Fatalf("want %d, got %v", tc.wantStatus, err)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			d := ojson.NewDoc(resp.Payload)
++			if d.Get("object").String() != "response.compaction" || d.Get("output.0.encrypted_content").String() != "sealed" {
++				t.Errorf("invalid envelope %s", resp.Payload)
++			}
++			if calls == 2 && (d.Get("usage.total_tokens").Int() != 46 || d.Get("created_at").Int() != 1788888888 || resp.Headers.Get("Content-Type") != "application/json") {
++				t.Error("usage, timestamp or JSON header lost")
++			}
++		})
++	}
++}
+diff --git a/internal/runtime/executor/codex_executor_execute.go b/internal/runtime/executor/codex_executor_execute.go
+index 51594e4a005cb8e219a4803ed33803a1e8a908cb..f5fafb21780c15e522665959b4d4678e7df60144 100644
+--- a/internal/runtime/executor/codex_executor_execute.go
++++ b/internal/runtime/executor/codex_executor_execute.go
+@@ -536,6 +536,7 @@ func (e *CodexExecutor) executeCodexResponsesCompactionStream(ctx context.Contex
+ }
+ 
+ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
++	triggerCtx := ctx
+ 	if errExpand := helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+ 		return resp, compactionExpandError(errExpand)
+ 	}
+@@ -550,7 +551,12 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
+ 	}
+ 
+ 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+-	defer reporter.TrackFailure(ctx, &err)
++	delegated := false
++	defer func() {
++		if !delegated {
++			reporter.TrackFailure(ctx, &err)
++		}
++	}()
+ 
+ 	from := opts.SourceFormat
+ 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+@@ -651,6 +657,17 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
+ 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
+ 		if errRead != nil {
+ 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
++		} else if httpResp.StatusCode == http.StatusNotFound && url == "https://chatgpt.com/backend-api/codex/responses/compact" &&
++			!isCompat && !codexAuthUsesAPIKey(auth) && from == sdktranslator.FormatOpenAIResponse &&
++			responseFormat == from && ctx.Err() == nil && codexCompactRouteMissing(b) {
++			if payload := codexCompactTriggerInput(req.Payload); payload != nil {
++				delegated = true
++				req.Payload = payload
++				opts.OriginalRequest = payload
++				opts.Alt = ""
++				opts.Stream = false
++				return e.compactViaCodexTrigger(triggerCtx, auth, req, opts)
++			}
+ 		}
+ 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
+ 		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
+diff --git a/sdk/cliproxy/auth/codex_placement.go b/sdk/cliproxy/auth/codex_placement.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2c2c55ffc1ef68492e9d558fd9b715865ab1720
+--- /dev/null
++++ b/sdk/cliproxy/auth/codex_placement.go
+@@ -0,0 +1,73 @@
++package auth
++
++import (
++	"context"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	log "github.com/sirupsen/logrus"
++)
++
++func (s *SessionAffinitySelector) codexPlacement(ctx context.Context, auths []*Auth) *inFlightScope {
++	scope, _ := ctx.Value(inFlightScopeContextKey{}).(*inFlightScope)
++	if scope == nil || scope.tracker == nil || len(auths) == 0 {
++		return nil
++	}
++	if _, ok := s.fallback.(*RoundRobinSelector); !ok {
++		return nil
++	}
++	for _, a := range auths {
++		if codexTeam(a) == "" {
++			return nil
++		}
++	}
++	return scope
++}
++
++func (s *inFlightScope) bindPlacement(account string, metadata map[string]any) {
++	s.tracker.mu.Lock()
++	defer s.tracker.mu.Unlock()
++	s.account = account
++	s.session, _ = metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string)
++}
++
++func (s *inFlightScope) affinityFallback(available []*Auth) []*Auth {
++	if s == nil {
++		return highestPriorityAuths(available)
++	}
++	if len(available) == 0 {
++		return available
++	}
++	t := s.tracker
++	counts := make(map[string]int, len(available))
++	seen := make(map[[2]string]bool)
++	t.mu.Lock()
++	for active := range t.inflightScopes {
++		if active == s || active.account == "" {
++			continue
++		}
++		if active.session != "" {
++			key := [2]string{active.account, active.session}
++			if seen[key] {
++				continue
++			}
++			seen[key] = true
++		}
++		counts[active.account]++
++	}
++	t.mu.Unlock()
++	minimum := counts[available[0].ID]
++	candidates := make([]*Auth, 0, len(available))
++	for _, a := range available {
++		n := counts[a.ID]
++		if n < minimum {
++			minimum = n
++			candidates = candidates[:0]
++		}
++		if n == minimum {
++			candidates = append(candidates, a)
++		}
++	}
++	pool := highestPriorityAuths(candidates)
++	log.Infof("codex_placement eligible=%d least_busy=%d min_sessions=%d preferred=%d", len(available), len(candidates), minimum, len(pool))
++	return pool
++}
+diff --git a/sdk/cliproxy/auth/codex_placement_test.go b/sdk/cliproxy/auth/codex_placement_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8dccd85a5d9aa858c3ed8257dfa5eb7f7bbacde4
+--- /dev/null
++++ b/sdk/cliproxy/auth/codex_placement_test.go
+@@ -0,0 +1,181 @@
++package auth
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"slices"
++	"testing"
++	"time"
++
++	ex "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func placementManager(t *testing.T) (*Manager, []string) {
++	t.Helper()
++	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
++		Fallback: &RoundRobinSelector{}, TTL: time.Hour, RebindOn: SessionAffinityRebindOnQuota,
++	})
++	t.Cleanup(selector.Stop)
++	m := NewManager(nil, selector, nil)
++	m.SetRetryConfig(0, 0, 2)
++	ids := registerOverloadAuths(t, m, 3)
++	for i, id := range ids {
++		a, _ := m.GetByID(id)
++		a.Metadata = map[string]any{"plan_type": "team", "account_id": fmt.Sprint(i / 2)}
++		if _, err := m.Update(t.Context(), a); err != nil {
++			t.Fatal(err)
++		}
++	}
++	return m, ids
++}
++
++func placementOpts(id string) ex.Options {
++	return ex.Options{Headers: http.Header{"X-Session-Id": {id}}, Metadata: map[string]any{}}
++}
++
++func TestCodexPlacementConcurrent(t *testing.T) {
++	for _, same := range []bool{false, true} {
++		t.Run(fmt.Sprintf("same=%v", same), func(t *testing.T) {
++			m, ids := placementManager(t)
++			started := make(chan string, 6)
++			release := make(chan struct{})
++			done := make(chan error, 6)
++			m.RegisterExecutor(&mockCustomErrorExecutor{identifier: "codex", executeFn: func(ctx context.Context, a *Auth, _ ex.Request, _ ex.Options) (ex.Response, error) {
++				started <- a.ID
++				select {
++				case <-release:
++				case <-ctx.Done():
++				}
++				return ex.Response{}, nil
++			}})
++			for i := 0; i < 6; i++ {
++				go func() {
++					id := fmt.Sprint(i)
++					if same {
++						id = "shared"
++					}
++					_, err := m.Execute(t.Context(), []string{"codex"}, ex.Request{Model: "gpt-5.6-terra"}, placementOpts(id))
++					done <- err
++				}()
++			}
++			counts := map[string]int{}
++			for range 6 {
++				select {
++				case id := <-started:
++					counts[id]++
++				case err := <-done:
++					t.Fatalf("early result: %v", err)
++				case <-time.After(5 * time.Second):
++					t.Fatal("attempt did not start")
++				}
++			}
++			close(release)
++			for range 6 {
++				if err := <-done; err != nil {
++					t.Fatal(err)
++				}
++			}
++			if same && counts[ids[0]] != 6 || !same && (counts[ids[0]] != 2 || counts[ids[1]] != 2 || counts[ids[2]] != 2) {
++				t.Fatal(counts)
++			}
++			if m.InFlightSnapshot().InFlight != 0 {
++				t.Fatal("occupied after return")
++			}
++		})
++	}
++}
++
++func TestCodexPlacementStreamLifecycle(t *testing.T) {
++	m, ids := placementManager(t)
++	var order []string
++	var streams []chan ex.StreamChunk
++	m.RegisterExecutor(&customStreamMockExecutor{identifier: "codex", streamFn: func(_ context.Context, a *Auth, _ ex.Request, _ ex.Options) (*ex.StreamResult, error) {
++		order = append(order, a.ID)
++		ch := make(chan ex.StreamChunk, 2)
++		ch <- ex.StreamChunk{Payload: []byte(`data: {"type":"response.output_item.added"}`)}
++		streams = append(streams, ch)
++		return &ex.StreamResult{Chunks: ch}, nil
++	}})
++	var results []*ex.StreamResult
++	open := func(name string, want int) {
++		t.Helper()
++		r, err := m.ExecuteStream(t.Context(), []string{"codex"}, ex.Request{Model: "gpt-5.6-terra"}, placementOpts(name))
++		if err != nil {
++			t.Fatal(err)
++		}
++		results = append(results, r)
++		if c, ok := <-r.Chunks; !ok || c.Err != nil {
++			t.Fatal("no first chunk")
++		}
++		if order[len(order)-1] != ids[want] {
++			t.Fatalf("%s: got %v, wanted last %s", name, order, ids[want])
++		}
++	}
++	finish := func(i int) {
++		streams[i] <- ex.StreamChunk{Payload: []byte(`data: {"type":"response.completed"}`)}
++		close(streams[i])
++		for c := range results[i].Chunks {
++			if c.Err != nil {
++				t.Fatal(c.Err)
++			}
++		}
++		streams[i] = nil
++	}
++	open("one", 0)
++	open("two", 1)
++	open("three", 2)
++	finish(1)
++	open("four", 1)
++	open("one", 0)
++	open("five", 0)
++	open("six", 1)
++	finish(2)
++	open("two", 1)
++	open("seven", 2)
++	for i, ch := range streams {
++		if ch != nil {
++			finish(i)
++		}
++	}
++	if m.InFlightSnapshot().InFlight != 0 {
++		t.Fatal("stream leaked load")
++	}
++}
++
++func TestCodexPlacementRecovery(t *testing.T) {
++	for _, quota := range []bool{false, true} {
++		t.Run(fmt.Sprintf("quota=%v", quota), func(t *testing.T) {
++			m, ids := placementManager(t)
++			var order []string
++			m.RegisterExecutor(&mockCustomErrorExecutor{identifier: "codex", executeFn: func(_ context.Context, a *Auth, _ ex.Request, _ ex.Options) (ex.Response, error) {
++				order = append(order, a.ID)
++				if len(order) == 2 {
++					if quota {
++						return ex.Response{}, customStatusError{code: 429, msg: "quota exhausted"}
++					}
++					return ex.Response{}, overloadStatusError()
++				}
++				return ex.Response{}, nil
++			}})
++			const model = "gpt-5.6-terra"
++			call := func() {
++				t.Helper()
++				if _, err := m.Execute(t.Context(), []string{"codex"}, ex.Request{Model: model}, placementOpts("sticky")); err != nil {
++					t.Fatal(err)
++				}
++			}
++			call()
++			call()
++			expireSessionAffinityPriorityModelCooldown(t, m, ids[0], model)
++			call()
++			want := []string{ids[0], ids[0], ids[2], ids[0]}
++			if quota {
++				want[2], want[3] = ids[1], ids[1]
++			}
++			if !slices.Equal(order, want) {
++				t.Fatalf("got %v want %v", order, want)
++			}
++		})
++	}
++}
+diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
+index 75eecb9204ac56ed28ddf655acb62d01f4e19ca0..790c08d4a5bfe41694797b39f25a1a7bc07a3491 100644
+--- a/sdk/cliproxy/auth/conductor_execution.go
++++ b/sdk/cliproxy/auth/conductor_execution.go
+@@ -1926,6 +1926,83 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers
+ 	return m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+ }
+ 
++func codexTeam(a *Auth) string {
++	if a == nil || a.Provider != "codex" || authMetadataString(a, "plan_type") != "team" {
++		return ""
++	}
++	return authMetadataString(a, "account_id")
++}
++
++func codexOverload(err error) bool {
++	if statusCodeFromError(err) != 503 || isCredentialScopedError(err) {
++		return false
++	}
++	if errorCodeFromError(err) == "server_is_overloaded" {
++		return true
++	}
++	for e := err; e != nil; e = errors.Unwrap(e) {
++		body := e.Error()
++		for _, path := range []string{"error.code", "code", "response.error.code"} {
++			if ojson.Get(body, path).String() == "server_is_overloaded" {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func codexAttempt(a *Auth, from string, err error) string {
++	if err == nil && from == "" {
++		return ""
++	}
++	team := codexTeam(a)
++	if team == "" {
++		return ""
++	}
++	category, next := "other", ""
++	switch {
++	case err == nil:
++		category = "accepted"
++	case codexOverload(err):
++		category, next = "overload", team
++	case isCredentialScopedError(err) || statusCodeFromError(err) == 402:
++		category = "quota"
++	case statusCodeFromError(err) == 401:
++		category = "unauthorized"
++	case statusCodeFromError(err) == 403:
++		category = "forbidden"
++	case statusCodeFromError(err) == 429:
++		category = "rate_limit"
++	}
++	retry := "none"
++	if from != "" {
++		retry = "cross"
++		if from == team {
++			retry = "same"
++		}
++	}
++	digest := sha256.Sum256([]byte(team))
++	log.Infof("codex_route team=%x retry=%s result=%s", digest[:6], retry, category)
++	return next
++}
++
++func (m *Manager) pickAfterOverload(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, from string) (*Auth, ProviderExecutor, string, error) {
++	if from != "" && len(providers) == 1 && providers[0] == "codex" && !m.HomeEnabled() {
++		excluded := maps.Clone(tried)
++		m.mu.RLock()
++		for id, candidate := range m.auths {
++			if team := codexTeam(candidate); team == "" || team == from {
++				excluded[id] = struct{}{}
++			}
++		}
++		m.mu.RUnlock()
++		if a, executor, provider, err := m.pickNextMixed(ctx, providers, model, opts, excluded); err == nil {
++			return a, executor, provider, nil
++		}
++	}
++	return m.pickNextMixedWithLazyDiscovery(ctx, providers, model, opts, tried)
++}
++
+ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
+ 	if len(providers) == 0 {
+ 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
+@@ -1965,6 +2042,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 	}
+ 	attempted := make(map[string]struct{})
+ 	lastAttemptedAuthID := ""
++	overloadedTeam := ""
+ 	var lastErr error
+ 	var upstreamErr error
+ 	for {
+@@ -1998,7 +2076,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
+ 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
+ 		}
+-		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
++		auth, executor, provider, errPick := m.pickAfterOverload(ctx, providers, routeModel, pickOpts, tried, overloadedTeam)
+ 		if errPick == nil {
+ 			updateInFlightScopeProvider(ctx, provider)
+ 		}
+@@ -2211,6 +2289,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 					warnLogUpstreamFailure(execCtx, entry, provider, upstreamModel, auth, durationExec, errExec)
+ 				}
+ 			}
++			overloadedTeam = codexAttempt(auth, overloadedTeam, errExec)
+ 			if errCancel := claudeOAuthRequestCancellation(execCtx, auth, errExec); errCancel != nil {
+ 				return cliproxyexecutor.Response{}, errCancel
+ 			}
+@@ -2704,6 +2783,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 	homeSameAuthRetryPending := false
+ 	attempted := make(map[string]struct{})
+ 	lastAttemptedAuthID := ""
++	overloadedTeam := ""
+ 	var lastErr error
+ 	var upstreamErr error
+ 	var roundTiming homeRetryRoundTiming
+@@ -2758,7 +2838,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 				provider = selection.Provider
+ 			}
+ 		} else {
+-			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
++			auth, executor, provider, errPick = m.pickAfterOverload(ctx, providers, routeModel, pickOpts, tried, overloadedTeam)
+ 			if errPick == nil {
+ 				updateInFlightScopeProvider(ctx, provider)
+ 			}
+@@ -3137,6 +3217,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 			}
+ 		}
+ 		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
++		overloadedTeam = codexAttempt(auth, overloadedTeam, errStream)
+ 		if errStream != nil {
+ 			errStream = markAttemptProvider(errStream, provider)
+ 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
+diff --git a/sdk/cliproxy/auth/conductor_inflight.go b/sdk/cliproxy/auth/conductor_inflight.go
+index 45cbd6a949ffa7913cc99cc4b96b07c2498a1f45..740fa7102f105a514118a6c1a35149e08f14fb71 100644
+--- a/sdk/cliproxy/auth/conductor_inflight.go
++++ b/sdk/cliproxy/auth/conductor_inflight.go
+@@ -20,6 +20,7 @@ type InFlightSnapshot struct {
+ // already tracks Home-dispatched executions for that lifetime.
+ type inFlightTracker struct {
+ 	mu             sync.Mutex
++	placement      sync.Mutex
+ 	count          int64
+ 	oldestStarted  time.Time
+ 	byProvider     map[string]int64
+@@ -37,6 +38,8 @@ func newInFlightTracker() *inFlightTracker {
+ type inFlightScope struct {
+ 	tracker  *inFlightTracker
+ 	provider string
++	account  string
++	session  string
+ 	done     sync.Once
+ }
+ 
+@@ -171,6 +174,7 @@ func wrapInFlightStreamResult(result *cliproxyexecutor.StreamResult, scope *inFl
+ 		// between stream end and upstream result bookkeeping.
+ 		defer scope.end()
+ 		if result.Chunks == nil {
++			scope.end()
+ 			close(out)
+ 			return
+ 		}
+@@ -181,6 +185,7 @@ func wrapInFlightStreamResult(result *cliproxyexecutor.StreamResult, scope *inFl
+ 				forward = false
+ 			case chunk, ok := <-result.Chunks:
+ 				if !ok {
++					scope.end()
+ 					close(out)
+ 					return
+ 				}
+diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
+index 8732a05006aa5f23d301da22c2c99f4bb0ee0440..97451ab771814c49e6f14987d81f11ca74c2e49d 100644
+--- a/sdk/cliproxy/auth/selector.go
++++ b/sdk/cliproxy/auth/selector.go
+@@ -1941,6 +1941,20 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
+ 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
+ 
++	scope := s.codexPlacement(ctx, auths)
++	if scope != nil {
++		scope.tracker.placement.Lock()
++		defer scope.tracker.placement.Unlock()
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		defer func() {
++			if selected != nil && errPick == nil {
++				scope.bindPlacement(selected.ID, opts.Metadata)
++			}
++		}()
++	}
++
+ 	isKeepalive := isAntigravityPromptCacheKeepalive(provider, auths, opts)
+ 	if isKeepalive {
+ 		opts.Metadata[antigravityKeepaliveMetadataKey] = true
+@@ -1950,7 +1964,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 	// consulted when no header, body, or execution-session identity is present.
+ 	explicitID, explicitFallbackID, explicitAliasIDs := extractExplicitSessionIDsWithAliases(opts.Headers, opts.OriginalRequest, opts.Metadata)
+ 	if explicitID == "" {
+-		if auth, handled, errLCP := s.pickLCP(ctx, provider, model, opts, auths, entry, &reservation, isKeepalive, canPropagateSelectionID); handled || errLCP != nil {
++		if auth, handled, errLCP := s.pickLCP(ctx, provider, model, opts, auths, entry, &reservation, isKeepalive, canPropagateSelectionID, scope); handled || errLCP != nil {
+ 			return auth, errLCP
+ 		}
+ 	} else if opts.Metadata != nil {
+@@ -2004,21 +2018,21 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 			entry.Debugf("session-affinity: keepalive has no session ID, refusing unbound routing | provider=%s model=%s", provider, model)
+ 			return nil, unboundKeepaliveError()
+ 		}
+-		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
++		fallbackAuths, errAvailable := getSelectorAvailableAuthsAcrossPriorities(ctx, availabilityCandidates, provider, model, now)
+ 		if errAvailable != nil {
+ 			return nil, errAvailable
+ 		}
+ 		entry.Debugf("session-affinity: no session ID extracted, falling back to default selector | provider=%s model=%s", provider, model)
+-		return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
++		return s.pickWithAffinityReservation(ctx, provider, model, opts, scope.affinityFallback(fallbackAuths), nil, &reservation)
+ 	}
+ 
+ 	// A single availability pass serves both lookups: the bound credential is validated against
+-	// every priority tier, while the fallback selector keeps seeing only the highest tier.
++	// every priority tier.
+ 	available, err := getSelectorAvailableAuthsAcrossPriorities(ctx, availabilityCandidates, provider, model, now)
+ 	if err != nil && !s.rebindNeverForModel(model) && !isKeepalive {
+ 		return nil, err
+ 	}
+-	fallbackAuths := highestPriorityAuths(available)
++	fallbackAuths := func() []*Auth { return scope.affinityFallback(available) }
+ 
+ 	modelKey := canonicalModelKey(model)
+ 	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+@@ -2287,7 +2301,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 				return nil, errBound
+ 			}
+ 			if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, existing.authID, s.now()) {
+-				failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
++				failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths(), nil, &reservation)
+ 				if errFailover != nil || failoverAuth == nil {
+ 					emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
+ 					return failoverAuth, errFailover
+@@ -2366,10 +2380,10 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 		)
+ 		if preserveBinding {
+ 			// Transient failover keeps the existing binding; skip binding-preference advisors.
+-			auth, err = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
++			auth, err = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths(), nil, &reservation)
+ 		} else {
+ 			// Cached auth not available and binding is being replaced.
+-			auth, calledAdvisor, reportOutcome, err = s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation)
++			auth, calledAdvisor, reportOutcome, err = s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths(), &reservation)
+ 		}
+ 		if err != nil {
+ 			return nil, err
+@@ -2526,7 +2540,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 				return nil, errBound
+ 			}
+ 			if !isSubagent && !isFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now) {
+-				auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
++				auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths(), nil, &reservation)
+ 				if err != nil {
+ 					return nil, err
+ 				}
+@@ -2582,7 +2596,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 			return nil, true, errBound
+ 		}
+ 		if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, existing.authID, nowCheck) {
+-			failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
++			failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths(), nil, &reservation)
+ 			if errFailover != nil || failoverAuth == nil {
+ 				return failoverAuth, true, errFailover
+ 			}
+@@ -2618,11 +2632,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 		}
+ 		if errRefresh != nil {
+ 			available = nil
+-			fallbackAuths = nil
+ 			return errRefresh
+ 		}
+ 		available = freshAvailable
+-		fallbackAuths = highestPriorityAuths(available)
+ 		return nil
+ 	}
+ 
+@@ -2740,7 +2752,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 			}
+ 		}
+ 	}
+-	auth, calledAdvisor, reportOutcome, err := s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation)
++	auth, calledAdvisor, reportOutcome, err := s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths(), &reservation)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -3223,7 +3235,7 @@ func (s *SessionAffinitySelector) pickAntigravityKeepaliveReadOnly(
+ 	return nil, errBound
+ }
+ 
+-func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, entry *log.Entry, reservation **weightedReservation, isKeepalive bool, canPropagateSelectionID bool) (*Auth, bool, error) {
++func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, entry *log.Entry, reservation **weightedReservation, isKeepalive bool, canPropagateSelectionID bool, scope *inFlightScope) (*Auth, bool, error) {
+ 	if s == nil || s.matcher == nil {
+ 		return nil, false, nil
+ 	}
+@@ -3475,7 +3487,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
+ 	if errAvailable != nil {
+ 		return nil, true, errAvailable
+ 	}
+-	fallbackAuths := highestPriorityAuths(available)
++	fallbackAuths := scope.affinityFallback(available)
+ 	var (
+ 		auth          *Auth
+ 		calledAdvisor bool
+diff --git a/sdk/cliproxy/auth/team_retry_test.go b/sdk/cliproxy/auth/team_retry_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..79f9d21ef340f4fc829285f115fa2c8123d0abfe
+--- /dev/null
++++ b/sdk/cliproxy/auth/team_retry_test.go
+@@ -0,0 +1,108 @@
++package auth
++
++import (
++	"context"
++	"net/http"
++	"slices"
++	"testing"
++
++	ex "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func TestCodexTeamRetry(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		stream    bool
++		alternate bool
++		firstErr  error
++		second    int
++	}{
++		{"bootstrap", true, true, overloadStatusError(), 2},
++		{"json", false, true, overloadStatusError(), 2},
++		{"same team fallback", true, false, overloadStatusError(), 1},
++		{"unrelated 503", true, true, customStatusError{code: 503, msg: "unavailable"}, 1},
++		{"normal", true, true, nil, -1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx := context.Background()
++			selector := NewSessionAffinitySelector(&RoundRobinSelector{})
++			t.Cleanup(selector.Stop)
++			m := NewManager(nil, selector, nil)
++			m.SetRetryConfig(0, 0, 2)
++			ids := registerOverloadAuths(t, m, 3)
++			for i, id := range ids {
++				a, _ := m.GetByID(id)
++				team := "alpha"
++				if i == 2 {
++					team = "beta"
++					a.Disabled = !tc.alternate
++				}
++				a.Metadata = map[string]any{"plan_type": "team", "account_id": team}
++				if _, err := m.Update(ctx, a); err != nil {
++					t.Fatal(err)
++				}
++			}
++			var order []string
++			attempt := func(a *Auth) error {
++				order = append(order, a.ID)
++				if len(order) == 1 {
++					return tc.firstErr
++				}
++				return nil
++			}
++			req := ex.Request{Model: "gpt-5.6-terra"}
++			options := func() ex.Options {
++				return ex.Options{Headers: http.Header{"X-Session-Id": []string{"retry-test"}}, Metadata: map[string]any{}}
++			}
++			if tc.stream {
++				m.RegisterExecutor(&customStreamMockExecutor{identifier: "codex", streamFn: func(_ context.Context, a *Auth, _ ex.Request, _ ex.Options) (*ex.StreamResult, error) {
++					if err := attempt(a); err != nil {
++						return nil, err
++					}
++					return successStreamResult(), nil
++				}})
++				r, err := m.ExecuteStream(ctx, []string{"codex"}, req, options())
++				if err != nil {
++					t.Fatal(err)
++				}
++				for c := range r.Chunks {
++					if c.Err != nil {
++						t.Fatal(c.Err)
++					}
++				}
++			} else {
++				m.RegisterExecutor(&mockCustomErrorExecutor{identifier: "codex", executeFn: func(_ context.Context, a *Auth, _ ex.Request, _ ex.Options) (ex.Response, error) {
++					return ex.Response{}, attempt(a)
++				}})
++				if _, err := m.Execute(ctx, []string{"codex"}, req, options()); err != nil {
++					t.Fatal(err)
++				}
++			}
++			want := []string{ids[0]}
++			if tc.second >= 0 {
++				want = append(want, ids[tc.second])
++			}
++			if !slices.Equal(order, want) {
++				t.Fatalf("got %v, want %v", order, want)
++			}
++			a, _ := m.GetByID(ids[0])
++			if a.Quota.Exceeded || a.ModelStates[req.Model] != nil && a.ModelStates[req.Model].Quota.Exceeded {
++				t.Fatal("capacity counted as quota exhaustion")
++			}
++		})
++	}
++}
++
++func TestCodexOverloadBoundary(t *testing.T) {
++	for _, code := range []int{401, 403, 429, 503} {
++		err := customStatusError{code: code, msg: `{"type":"error","code":"server_is_overloaded"}`}
++		if codexOverload(err) != (code == 503) {
++			t.Fatal(code)
++		}
++	}
++	for _, code := range []string{"usage_limit_reached", "token_revoked", "rate_limit_exceeded"} {
++		if codexOverload(customStatusError{code: 503, msg: `{"error":{"code":"` + code + `","message":"server_is_overloaded"}}`}) {
++			t.Fatal(code)
++		}
++	}
++}
