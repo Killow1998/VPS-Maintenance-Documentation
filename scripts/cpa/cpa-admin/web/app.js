@@ -207,20 +207,22 @@ function renderAccounts() {
       const kind = !a.enabled ? "stale" : percent <= 15 ? "critical" : percent <= 40 ? "low" : "";
       return `<div class="quota-row"><div class="quota-line"><span>${esc(windowName)}剩余额度</span><strong class="${kind}">${esc(percent)}%</strong></div><progress class="${kind}" max="100" value="${esc(percent)}" aria-label="${esc(a.name + windowName)}剩余额度 ${esc(percent)}%"></progress><div class="reset">${value.resets_at ? `重置 ${esc(timestamp(value.resets_at))}（${esc(duration(value.resets_at))}）` : "重置时间未知"}</div></div>`;
     }).join("") : `<div class="account-unknown">${esc(!a.enabled ? "账号已停用" : a.quota_reason === "observer_unavailable" ? "额度查询服务暂不可用" : "尚无额度数据")}</div>`;
-    const reasons = {observer_unavailable: "额度查询服务暂不可用", missing_scope: "额度授权缺少 profile 权限", upstream_http_429: "额度查询被限流", quota_backoff: "额度查询等待重试", quota_awaiting_sample: "等待下一次额度采集", upstream_http_401: "额度授权已失效", upstream_http_403: "额度查询被拒绝", quota_lookup_failed: "额度采集失败", credential_refresh_failed: "额度凭据刷新失败", quota_identity_mismatch: "额度授权账号不匹配", quota_source_missing: "缺少额度授权"};
+    const reasons = {observer_unavailable: "额度查询服务暂不可用", missing_scope: "额度授权缺少 profile 权限", upstream_http_429: "额度查询被限流", quota_backoff: "额度查询等待重试", quota_awaiting_sample: "等待下一次额度采集", upstream_http_401: "上次额度查询未通过授权（401）", upstream_http_403: "额度查询被拒绝", quota_lookup_failed: "额度采集失败", credential_refresh_failed: "额度凭据刷新失败", quota_identity_mismatch: "额度授权账号不匹配", quota_source_missing: "缺少额度授权"};
     const notice = reasons[a.quota_reason] || (a.quota_status === "unavailable" && !windows.length ? "额度采集失败" : "");
+    const authorization = a.quota_auth_status === "reauthorize" ? "额度授权已失效，需重新授权" : "";
     const updated = a.as_of ? `上次采集 ${timestamp(a.as_of)}` : "";
     const waitingForSample = a.quota_reason === "quota_awaiting_sample";
     const nextCheck = waitingForSample ? a.next_poll_at : a.retry_at;
     const retry = Date.parse(nextCheck) > Date.now() ? ` · ${waitingForSample ? "下次采集" : "重试"} ${timestamp(nextCheck)}（${duration(nextCheck)}）` : "";
     const unknownQuota = !windows.length || windows.some(([, w]) => !Number.isFinite(w.remaining_percent));
     const exhaustedQuota = windows.some(([, w]) => w.remaining_percent === 0);
-    const quotaState = notice || (!a.enabled ? "已停用" : a.stale ? (windows.length ? "" : "尚无读数")
+    const quotaState = notice || (!a.enabled ? "已停用" : a.stale ? (windows.length ? "历史额度" : "尚无读数")
       : exhaustedQuota ? "部分额度已用完" : unknownQuota ? "部分额度未知" : "已更新");
+    const quotaSummary = [authorization, authorization && a.quota_reason === "upstream_http_401" ? "" : quotaState, updated];
     const resetRows = (a.resets?.grants || []).map((g) => `<div class="grant-row"><span>${esc(grantName(g))} · ${g.resets_left}/${g.resets_total} 次</span><small>${g.ends_at ? `到期 ${esc(timestamp(g.ends_at))}（${esc(duration(g.ends_at))}）` : "无到期时间"}</small></div>`).join("");
     const resetReason = resetUnavailableReason(a);
     const resets = `<div class="reset-grants">${a.resets?.status === "ok" ? resetRows || "暂无官方 reset" : "官方 reset 信息未取得"}<button class="button subtle" data-reset-account="${esc(a.id)}" ${resetReason ? `disabled aria-describedby="reset-status-${esc(a.id)}"` : ""}>重置 Claude 额度</button>${resetReason ? `<p class="reset" id="reset-status-${esc(a.id)}">${esc(resetReason)}</p>` : ""}</div>`;
-    return `<article class="account-card"><div class="account-title"><div><div class="account-name">${esc(a.name)}</div><div class="account-plan">${esc(a.plan)} · 转发：${esc(routingStatus(a))}</div></div><span class="status ${a.enabled ? "" : "offline"}"><i></i>${a.enabled ? "启用" : "停用"}</span></div><div class="account-updated ${notice ? "quota-warning" : ""}">额度：${esc([quotaState, updated].filter(Boolean).join(" · ") + retry)}</div>${quota}${resets}</article>`;
+    return `<article class="account-card"><div class="account-title"><div><div class="account-name">${esc(a.name)}</div><div class="account-plan">${esc(a.plan)} · 转发：${esc(routingStatus(a))}</div></div><span class="status ${a.enabled ? "" : "offline"}"><i></i>${a.enabled ? "启用" : "停用"}</span></div><div class="account-updated ${notice || authorization ? "quota-warning" : ""}">额度：${esc(quotaSummary.filter(Boolean).join(" · ") + retry)}</div>${quota}${resets}</article>`;
   }).join("");
   updateQuotaRefreshButton();
 }

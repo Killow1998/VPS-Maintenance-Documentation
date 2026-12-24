@@ -32,6 +32,22 @@ class QuotaView:
         rows = []
         for account in self.data.get("accounts", []):
             rows.append(("account", account))
+            if account.get("enabled"):
+                reason = account.get("reason")
+                authorization = "额度授权失效" if account.get("quota_auth_status") == "reauthorize" else ""
+                query = {
+                    "upstream_http_429": "上次查询被限流",
+                    "quota_backoff": "等待重试",
+                    "quota_awaiting_sample": "等待采集",
+                    "upstream_http_401": "上次查询未通过授权（401）" if not authorization else "",
+                    "missing_scope": "额度授权缺少 profile 权限",
+                }.get(reason)
+                if account.get("retry_at"):
+                    query = (query or "等待重试") + " · 重试 " + beijing(account["retry_at"])
+                if not authorization and not query and account.get("stale") and account.get("as_of"):
+                    query = "历史额度"
+                if authorization or query:
+                    rows.append(("notice", " · ".join(label for label in (authorization, query) if label)))
             windows = account.get("windows", {})
             if not windows:
                 rows.append(("empty", account))
@@ -85,9 +101,9 @@ class QuotaView:
                 self.put(y, reset_x, reset_label(window.get("resets_at")), curses.A_DIM)
             elif kind == "empty":
                 text = "已禁用，暂无窗口" if item and not item.get("enabled") else "暂无额度数据"
-                if item.get("reason"):
-                    text += " · " + str(item["reason"])
                 self.put(y, 3, text, curses.A_DIM)
+            elif kind == "notice":
+                self.put(y, 3, item, curses.A_BOLD)
         self.put(height - 3, 2, self.error or ("更新快照…" if self.loading else
                  "█ 剩余  ░ 已用   绿 >50%   黄 >20%   红 ≤20%   灰=禁用或未知"), curses.A_DIM)
         self.put(height - 2, 2, "↑↓ / PgUp / PgDn 滚动   r 更新   Enter / Esc 返回", curses.A_DIM)

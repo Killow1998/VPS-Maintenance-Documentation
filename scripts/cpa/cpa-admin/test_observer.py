@@ -113,7 +113,9 @@ class ObserverIntegrationTest(unittest.TestCase):
 
     def test_live_routing_is_independent_from_stale_quota(self):
         self.snapshot["accounts"][0].update(stale=True, status="unavailable", reason="upstream_http_429",
-                                           routing={"blocked": False})
+                                           quota_auth_status="reauthorize", routing={"blocked": False})
+        self.snapshot["accounts"][1].update(stale=True, status="unavailable", reason="upstream_http_429",
+                                           quota_auth_status="reauthorize")
         self.backend.routing = {
             "a": credential_routing({"status": "error", "unavailable": True, "cooldowns": [],
                                       "status_message": "OAuth: invalid grant: private diagnostic"}),
@@ -122,10 +124,16 @@ class ObserverIntegrationTest(unittest.TestCase):
         a, b = self.backend.account_quota()["accounts"]
         self.assertEqual(a["routing"], {"status": "reauthorize", "blocked": True})
         self.assertEqual(a["quota_reason"], "upstream_http_429")
+        self.assertEqual(a["quota_auth_status"], "reauthorize")
         self.assertEqual(a["windows"]["five_hour"]["remaining_percent"], 65)
         self.assertNotIn("private diagnostic", json.dumps(a))
         self.assertEqual(b["routing"], {"status": "available", "blocked": False})
+        self.assertEqual(b["quota_auth_status"], "reauthorize")
+        self.assertEqual(b["quota_reason"], "upstream_http_429")
         self.assertNotEqual(self.backend.quota({"a"})["accounts"][0]["routing"], a["routing"])
+        scoped = self.backend.quota({"b"})
+        self.assertEqual([account["id"] for account in scoped["accounts"]], ["b"])
+        self.assertEqual(scoped["accounts"][0]["quota_auth_status"], "reauthorize")
         self.assertNotIn("routing", self.backend.store.snapshot()["accounts"][0])
 
     def test_inventory_routing_change_does_not_rewrite_policy(self):

@@ -339,21 +339,31 @@ function Get-QuotaTime($Value) {
 }
 
 function Get-QuotaWaitLabel($Account) {
-    if ($Account.enabled -ne $true -or $Account.stale -ne $true) { return }
+    if ($Account.enabled -ne $true) { return }
+    $authorization = if ($Account.quota_auth_status -eq 'reauthorize') { '额度授权失效' }
+    if ($Account.stale -ne $true) { return $authorization }
     $retry = Get-QuotaTime $Account.retry_at
     $now = [DateTimeOffset]::UtcNow
+    $query = $null
     if ($null -ne $retry -and $retry -gt $now) {
         $label = if ($Account.reason -eq 'upstream_http_429') { '上游限流' } else { '等待重试' }
-        return "$label · " + $retry.ToOffset([TimeSpan]::FromHours(8)).ToString('MM-dd HH:mm') + ' 后重试（北京）'
+        $query = "$label · " + $retry.ToOffset([TimeSpan]::FromHours(8)).ToString('MM-dd HH:mm') + ' 后重试（北京）'
     } elseif ($Account.reason -eq 'quota_awaiting_sample') {
         $nextPoll = Get-QuotaTime $Account.next_poll_at
+        $query = '等待采集'
         if ($null -ne $nextPoll -and $nextPoll -gt $now) {
-            return '等待采集 · ' + $nextPoll.ToOffset([TimeSpan]::FromHours(8)).ToString('MM-dd HH:mm') + '（北京）'
+            $query += ' · ' + $nextPoll.ToOffset([TimeSpan]::FromHours(8)).ToString('MM-dd HH:mm') + '（北京）'
         }
-        return '等待采集'
-    } elseif ($Account.reason -in @('upstream_http_429', 'quota_backoff')) {
-        return '等待下一次采集'
+    } elseif ($Account.reason -eq 'upstream_http_429') {
+        $query = '上次查询被限流 · 等待下一次采集'
+    } elseif ($Account.reason -eq 'quota_backoff') {
+        $query = '等待下一次采集'
+    } elseif ($Account.reason -eq 'upstream_http_401' -and -not $authorization) {
+        $query = '上次查询未通过授权（401）'
+    } elseif ($Account.as_of -and -not $authorization) {
+        $query = '历史额度'
     }
+    return (@($authorization, $query) | Where-Object { $_ }) -join ' · '
 }
 
 function Get-ResetLabel($Value) {

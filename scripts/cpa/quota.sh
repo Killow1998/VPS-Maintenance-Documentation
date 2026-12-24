@@ -581,23 +581,29 @@ def beijing(value, seconds=False):
 
 
 def quota_wait_label(account):
-    if account.get("enabled") is not True or account.get("stale") is not True:
+    if account.get("enabled") is not True:
         return None
+    reason = account.get("reason")
+    authorization = "额度授权失效" if account.get("quota_auth_status") == "reauthorize" else ""
+    if account.get("stale") is not True:
+        return authorization or None
     retry = timestamp(account.get("retry_at"))
     now = dt.datetime.now(dt.timezone.utc)
-    reason = account.get("reason")
     if retry and retry > now:
         title = "上游限流" if reason == "upstream_http_429" else "等待重试"
-        return f"{title} · {retry.astimezone(BEIJING):%m-%d %H:%M} 后重试（北京）"
+        query = f"{title} · {retry.astimezone(BEIJING):%m-%d %H:%M} 后重试（北京）"
     elif reason == "quota_awaiting_sample":
         next_poll = timestamp(account.get("next_poll_at"))
-        if next_poll and next_poll > now:
-            return f"等待采集 · {next_poll.astimezone(BEIJING):%m-%d %H:%M}（北京）"
-        return "等待采集"
-    elif reason in ("upstream_http_429", "quota_backoff"):
-        return "等待下一次采集"
+        query = f"等待采集 · {next_poll.astimezone(BEIJING):%m-%d %H:%M}（北京）" if next_poll and next_poll > now else "等待采集"
+    elif reason == "upstream_http_429":
+        query = "上次查询被限流 · 等待下一次采集"
+    elif reason == "quota_backoff":
+        query = "等待下一次采集"
+    elif reason == "upstream_http_401" and not authorization:
+        query = "上次查询未通过授权（401）"
     else:
-        return None
+        query = "历史额度" if account.get("as_of") and not authorization else ""
+    return " · ".join(label for label in (authorization, query) if label) or None
 
 
 def render_usage(data):

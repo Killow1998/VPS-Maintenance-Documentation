@@ -797,6 +797,9 @@ class Observer:
                     item["source_identity"] = self.store.digest("quota-source:" + str(source_index))
                     item['source_verified'] = True
                     item['binding_name'], item['binding_revision'] = self.binding_fingerprints(entry.get('name'))
+                    message = str(source.get("status_message") or "")
+                    if source.get("requires_sign_in") is True or re.search(r"\binvalid[ _-]grant\b", message, re.IGNORECASE):
+                        item["quota_auth_status"] = "reauthorize"
                     same_binding = (old.get('source_verified') is True and
                                     old.get('source_identity') == item['source_identity'] and
                                     old.get('binding_name') == item['binding_name'] and
@@ -847,6 +850,7 @@ class Observer:
                             if error.status != 401 or error.retry_after or not source.get("name"):
                                 raise
                             self.backend.refresh_credential(source["name"])
+                            item.pop("quota_auth_status", None)
                             quota = self.query_quota(source_index, identity)
                         windows = quota_windows(quota)
                         item.update(windows={k: v for k, v in windows.items() if v["remaining_percent"] is not None},
@@ -953,6 +957,7 @@ class Observer:
                     account.pop("retry_at", None)
                 account.pop("next_poll_at", None)
                 account.pop("unknown_windows", None)
+                account.pop("quota_auth_status", None)
                 account.pop("resets", None)
                 account.pop("routing", None)
             legacy = self.store.legacy_quota_backoff(account["id"])

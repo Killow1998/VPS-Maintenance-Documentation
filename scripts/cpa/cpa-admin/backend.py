@@ -191,6 +191,7 @@ class Backend:
             account.update(windows=item.get("windows", {}), stale=item.get("stale", True),
                            as_of=item.get("as_of"), quota_status=item.get("status", "unknown"),
                            quota_reason=item.get("reason") or ("observer_unavailable" if snapshot.get("query_status") == "unavailable" else None),
+                           quota_auth_status=item.get("quota_auth_status"),
                            retry_at=item.get("retry_at"), next_poll_at=item.get("next_poll_at"),
                            resets=item.get("resets", {"status": "unknown", "grants": []}),
                            routing=routing.get(account["id"], {"status": "unknown"}),
