@@ -19,6 +19,20 @@ routing:
 - 空闲优先适用于本地轮询、启用会话亲和、候选全为可识别工作区的 Codex Team 账号。混入其他类型的候选时使用原生选择逻辑。
 - 单一 Codex 提供方遇到 `503 server_is_overloaded` 时，在允许重试的范围内优先换工作区。找不到合适的其他工作区时按原策略重试。临时过载只影响本次请求，额度耗尽或授权失效可重新绑定。排查时按 `codex_route` 的 `retry=cross`、`retry=same` 分组，并检查响应是否完成。
 
+## Responses WebSocket 与账号维护
+
+以下针对 `8.1.32-idle-first.2` 的 Codex OAuth 文件账号。**客户端能连上 CPA，不代表 CPA 到上游也走 WebSocket。** 同一池里只有部分账号启用时，换账号后可能走不同的上游传输方式。
+
+| 检查位置 | 作用 |
+|---|---|
+| 客户端 → Nginx → CPA | 客户端向 `GET /v1/responses` 发起升级。Nginx 到 CPA 使用 HTTP/1.1，传递 `Upgrade` 和 `Connection`，保留 API Key 鉴权。不要用 `aistudio` 的 `ws-auth` 判断 Codex 上游状态。 |
+| CPA → Codex | 要让下游 Responses WebSocket 请求也使用上游 WebSocket，在对应账号 JSON **顶层**保留布尔字段 `"websockets": true`。它不是全局路由策略，也不要求新开端口。 |
+| 普通 HTTP / SSE | HTTP 转上游 WebSocket 由独立字段 `http_to_websockets` 控制。只启用 `websockets` 时普通 HTTP 仍走 HTTP。请求体压缩、WebSocket 帧压缩和历史压缩也不是传输开关。 |
+
+**新增、重新授权、重新启用或恢复备份后**，从当前服务实际加载的 `oauth.auth-dir` 核对启用中的 Codex 账号，分别统计启用数、开关为真的数量及例外。不要打印授权文件或把完整文件复制到其他账号。若需要修正，先私下备份并记录原字段是否存在，只改指定账号的目标字段，保持属主、权限和停用状态。回滚时仅恢复原字段或移除原先不存在的字段，不用旧文件覆盖已刷新的凭据。若需重启加载，按下文空闲检查执行，长连接会断开。
+
+**验收分两段**：公网不带 Key 的升级请求应返回 401；带有效 Key 返回 101 只证明下游握手。经授权后用全新合成会话完成首轮，再在同一连接上用 `previous_response_id` 和增量输入续接，核对两轮结果。通过模拟上游的握手计数，或线上同一测试窗口内可归因的 `codex websockets: upstream connected` 事件核实上游传输。只记录聚合结果；没有上游证据时不要把 101 或续接成功写成上游已验证。
+
 ## 独立压缩返回 404
 
 客户端仍调用 `POST /v1/responses/compact`。先区分反向代理、本机网关和上游返回的错误。用空请求、不带 Key 访问受保护的接口，应得到 401。只有带鉴权的合成请求才能验证压缩是否可用。
