@@ -3,10 +3,11 @@ import hashlib
 import hmac
 import json
 import re
+import threading
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass
-
 
 SESSION_HEADERS = ("X-Claude-Code-Session-Id", "Session-Id", "X-Http-Session-Id", "X-Session-ID")
 
@@ -51,6 +52,8 @@ class Selection:
 class SessionRouter:
     def __init__(self, store, secret, *, ttl=86400, limit=10000):
         self.store, self.secret, self.ttl, self.limit = store, secret.encode(), ttl, limit
+        self._load_lock = threading.RLock()
+        self._in_flight = Counter()
         with store.db() as con:
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS session_routes (
@@ -62,7 +65,24 @@ class SessionRouter:
                     pool_hash TEXT PRIMARY KEY, sequence INTEGER NOT NULL, expires REAL NOT NULL);
             """)
 
-    def select(self, client, model, headers, body, candidates):
+    def reserve_attempt(self, attempt, account):
+        with self._load_lock:
+            self._in_flight[account] += 1
+        attempt.callback(self._release_attempt, account)
+
+    def _release_attempt(self, account):
+        with self._load_lock:
+            self._in_flight[account] -= 1
+            if self._in_flight[account] == 0:
+                del self._in_flight[account]
+
+    def select(self, client, model, headers, body, candidates, *, attempt):
+        with self._load_lock:
+            selection = self._select(client, model, headers, body, candidates)
+            self.reserve_attempt(attempt, selection.primary)
+        return selection
+
+    def _select(self, client, model, headers, body, candidates):
         raw = session_id(headers, body)
         # Missing identity is a stable per-Key binding, never a per-request identity.
         identity = "session:" + raw if raw else "key-fallback"
@@ -88,8 +108,12 @@ class SessionRouter:
             else:
                 cursor = con.execute("SELECT sequence FROM session_route_cursors WHERE pool_hash=?", (pool,)).fetchone()
                 sequence = cursor[0] if cursor else 0
-                primary = ids[sequence % len(ids)]
-                con.execute("INSERT OR REPLACE INTO session_route_cursors VALUES (?,?,?)", (pool, sequence + 1, at + self.ttl))
+                offset = sequence % len(ids)
+                recent = dict(con.execute("SELECT account_id, COUNT(*) FROM session_routes GROUP BY account_id"))
+                primary = min(ids[offset:] + ids[:offset],
+                              key=lambda account: (self._in_flight[account], recent.get(account, 0)))
+                next_sequence = ids.index(primary) + 1
+                con.execute("INSERT OR REPLACE INTO session_route_cursors VALUES (?,?,?)", (pool, next_sequence, at + self.ttl))
             if row:
                 con.execute("UPDATE session_routes SET expires=? WHERE client_id=? AND session_hash=? AND model=?", (at + self.ttl, *key))
             else:

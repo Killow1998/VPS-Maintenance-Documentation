@@ -1,9 +1,11 @@
 import concurrent.futures
-from email.message import Message
 import json
-from pathlib import Path
 import tempfile
+import threading
 import unittest
+from contextlib import ExitStack
+from email.message import Message
+from pathlib import Path
 from unittest.mock import patch
 
 from server import Store
@@ -18,11 +20,16 @@ class SessionRoutingTests(unittest.TestCase):
         self.router = SessionRouter(self.store, "synthetic-hmac")
         self.candidates = [{"id": "a"}, {"id": "b"}]
 
-    def select(self, session="test-session", client="client", candidates=None, router=None):
+    def select(self, session="test-session", client="client", candidates=None, router=None, *, model="test-model", attempt=None):
         headers = Message()
         if session is not None:
             headers['X-Session-ID'] = session
-        return (router or self.router).select(client, 'test-model', headers, {}, self.candidates if candidates is None else candidates)
+        router = router or self.router
+        candidates = self.candidates if candidates is None else candidates
+        if attempt is not None:
+            return router.select(client, model, headers, {}, candidates, attempt=attempt)
+        with ExitStack() as completed:
+            return router.select(client, model, headers, {}, candidates, attempt=completed)
 
     def test_known_header_and_claude_metadata_formats(self):
         for header in ('x-session-id', 'X-Claude-Code-Session-Id', 'Session-Id', 'X-Http-Session-Id'):
@@ -55,6 +62,38 @@ class SessionRoutingTests(unittest.TestCase):
             accounts = list(pool.map(lambda _: self.select('concurrent').primary, range(24)))
         self.assertEqual(set(accounts), {'a'})
         self.assertEqual(self.select('next').primary, 'b')
+
+    def test_new_bindings_prefer_idle_then_least_in_flight(self):
+        for session in ('b1', 'b2', 'b3'):
+            self.select(session, candidates=[{'id': 'b'}])
+        with ExitStack() as active:
+            self.assertEqual(self.select('one', attempt=active).primary, 'a')
+            self.assertEqual(self.select('two', attempt=active).primary, 'b')
+            self.assertEqual(self.select('one', attempt=active).primary, 'a')
+            self.assertEqual(self.select('three').primary, 'b')
+
+    def test_concurrent_new_sessions_see_reserved_account_despite_recent_usage(self):
+        for session in ('b1', 'b2', 'b3'):
+            self.select(session, candidates=[{'id': 'b'}])
+        barrier = threading.Barrier(2, timeout=5)
+        def select_while_other_is_active(session):
+            with ExitStack() as attempt:
+                chosen = self.select(session, attempt=attempt).primary
+                barrier.wait()
+                return chosen
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(select_while_other_is_active, ('one', 'two')), ['a', 'b'])
+
+    def test_only_valid_persisted_bindings_count_across_keys_and_models(self):
+        router = SessionRouter(self.store, 'synthetic-hmac', ttl=10)
+        with patch('session_routing.time.time', return_value=100):
+            for session in ('old1', 'old2'):
+                self.select(session, 'other-client', [{'id': 'a'}], router, model='other-model')
+        restarted = SessionRouter(self.store, 'synthetic-hmac', ttl=10)
+        with patch('session_routing.time.time', return_value=105):
+            self.assertEqual(self.select('new', router=restarted).primary, 'b')
+        with patch('session_routing.time.time', return_value=111):
+            self.assertEqual(self.select('after-expiry', router=restarted).primary, 'a')
 
     def test_missing_primary_preserves_binding_until_backup_succeeds(self):
         self.assertEqual(self.select().primary, 'a')

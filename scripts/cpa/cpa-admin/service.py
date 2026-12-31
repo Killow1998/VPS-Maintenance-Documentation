@@ -3,16 +3,17 @@ import argparse
 import hashlib
 import hmac
 import http.client
-from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import sqlite3
 import threading
 import time
+from contextlib import ExitStack
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from authentication import Authentication
@@ -354,8 +355,9 @@ class Handler(BaseHTTPRequestHandler):
                 candidates = [a for a in usable if base_model in self.backend.models.get(a["id"], {})]
             if not candidates:
                 raise PolicyError(400, "获准账号不支持这个模型。")
-            selection = self.server.router.select(identity, base_model, self.headers, body, candidates)
-            return self.forward_model(key, identity, body, model, selection)
+            with ExitStack() as attempt:
+                selection = self.server.router.select(identity, base_model, self.headers, body, candidates, attempt=attempt)
+                return self.forward_model(key, identity, body, model, selection, attempt)
         except PolicyError as error:
             self.close_connection = True
             self.answer(error.status, {"type": "error", "error": {"type": "permission_error" if error.status in (401, 403) else "api_error", "message": error.message}})
@@ -382,7 +384,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             con.close()
 
-    def forward_model(self, key, identity, body, model, selection):
+    def forward_model(self, key, identity, body, model, selection, attempt):
         candidates = selection.candidates
         migrate = False
         last_failure = None
@@ -392,16 +394,20 @@ class Handler(BaseHTTPRequestHandler):
             if lower in ("accept", "user-agent", "x-app") or lower in SESSION_HEADER_NAMES or lower.startswith(("anthropic-", "x-stainless-", "x-claude-", "x-client-")):
                 headers[name] = value
         for index, account in enumerate(candidates):
-            # Every new attempt rechecks the committed policy. No fallback can widen its scope.
-            if account["id"] not in {a["id"] for a in self.backend.allowed(identity) if a["enabled"] and a["route_ready"]}:
-                if account["id"] == selection.primary:
-                    migrate = True
-                continue
-            connection = http.client.HTTPConnection(self.backend.host, self.backend.port, timeout=60)
-            body["model"] = account["prefix"] + "/" + model
             try:
+                # Every new attempt rechecks the committed policy. No fallback can widen its scope.
+                if account["id"] not in {a["id"] for a in self.backend.allowed(identity) if a["enabled"] and a["route_ready"]}:
+                    if account["id"] == selection.primary:
+                        migrate = True
+                    continue
+                if index:
+                    self.server.router.reserve_attempt(attempt, account["id"])
+                connection = http.client.HTTPConnection(self.backend.host, self.backend.port, timeout=60)
+                attempt.callback(connection.close)
+                body["model"] = account["prefix"] + "/" + model
                 connection.request("POST", self.path, json.dumps(body, ensure_ascii=False).encode(), headers)
                 response = connection.getresponse()
+                attempt.callback(response.close)
                 if response.status in (401, 403, 429, 503) and index < len(candidates) - 1:
                     migrate = migrate or (account["id"] == selection.primary and response.status in (401, 403, 429))
                     failure_headers = {name: value for name, value in response.getheaders()
@@ -463,7 +469,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
                 return
             finally:
-                connection.close()
+                attempt.close()
         if last_failure is not None:
             return self.answer(*last_failure)
         raise PolicyError(403, "账号权限已变更，请重新请求。")

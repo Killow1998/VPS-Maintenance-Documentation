@@ -1,19 +1,27 @@
 import copy
 import http.client
 import json
-from pathlib import Path
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
 
-from authentication import Authentication, digest
 import authentication
+from authentication import Authentication, digest
 from server import PolicyError, Store
-from service import COOKIE, Server, SSE_BUFFER_LIMIT, SSECompletionGate, expected_stream_choices
+from service import (
+    COOKIE,
+    SSE_BUFFER_LIMIT,
+    Handler,
+    Server,
+    SSECompletionGate,
+    expected_stream_choices,
+)
 
 
 class SSECompletionGateTest(unittest.TestCase):
@@ -330,7 +338,7 @@ class GatewayTest(unittest.TestCase):
         return self.request('/v1/messages', {'model': 'claude-test', 'messages': [], **extra},
                             {'Authorization': 'Bearer ' + key, **({'X-Session-ID': session} if session else {})})
 
-    def test_session_stays_on_one_upstream_and_only_new_sessions_rotate(self):
+    def test_session_stays_on_one_upstream_and_new_session_uses_less_recent_account(self):
         for _ in range(3): self.assertEqual(self.session_model()[0], 200)
         self.assertEqual([c['model'] for c in self.calls], ['account-a/claude-test'] * 3)
         self.assertEqual(self.session_headers, ['one'] * 3)
@@ -497,6 +505,49 @@ class GatewayTest(unittest.TestCase):
         self.truncated.clear()
         self.statuses.clear()
         self.assertEqual(self.session_model()[0], 200)
+        self.assertEqual(self.calls[-1]['model'], 'account-a/claude-test')
+        self.assertEqual(self.session_model('after-truncation')[0], 200)
+        self.assertEqual(self.calls[-1]['model'], 'account-b/claude-test')
+
+    def test_retry_releases_primary_and_counts_backup_until_stream_finishes(self):
+        self.assertEqual(self.session_model()[0], 200)
+        self.assertEqual(self.session_model('restricted', key='test-client')[0], 200)
+        self.assertEqual(self.calls[-1]['model'], 'account-a/claude-test')
+        sent, finish, released = threading.Event(), threading.Event(), threading.Event()
+        self.delayed_sse['account-b'] = sent, finish
+        self.failures.add('account-a')
+        release = self.server.router._release_attempt
+        def record_release(account):
+            release(account)
+            if account == 'account-b':
+                released.set()
+        with patch.object(self.server.router, '_release_attempt', side_effect=record_release), ThreadPoolExecutor(max_workers=1) as pool:
+            stream = pool.submit(self.session_model, stream=True)
+            try:
+                self.assertTrue(sent.wait(5))
+                self.failures.clear()
+                self.assertEqual(self.session_model('during-stream')[0], 200)
+                self.assertEqual(self.calls[-1]['model'], 'account-a/claude-test')
+                self.assertFalse(released.is_set())
+            finally:
+                finish.set()
+            self.assertEqual(stream.result(timeout=5)[0], 200)
+            self.assertTrue(released.wait(5))
+        self.assertEqual(self.session_model('after-stream')[0], 200)
+        self.assertEqual(self.calls[-1]['model'], 'account-b/claude-test')
+
+    def test_disconnect_during_stream_releases_account(self):
+        self.assertEqual(self.session_model('one')[0], 200)
+        self.assertEqual(self.session_model('two')[0], 200)
+        original_end_headers = Handler.end_headers
+        def fail_after_headers(handler):
+            original_end_headers(handler)
+            handler.wfile.write = fail_write
+        def fail_write(_):
+            raise BrokenPipeError
+        with patch.object(Handler, 'end_headers', fail_after_headers), self.assertRaises(http.client.IncompleteRead):
+            self.session_model('one', stream=True)
+        self.assertEqual(self.session_model('after-disconnect')[0], 200)
         self.assertEqual(self.calls[-1]['model'], 'account-a/claude-test')
 
     def test_completed_backup_is_bound_before_client_sees_end_of_stream(self):

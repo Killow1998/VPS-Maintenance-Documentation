@@ -45,7 +45,9 @@ python3 cpa-tools/api_keys.py permissions
 
 ## 会话调度
 
-网关按新会话轮询，不再逐请求轮询。绑定范围为 **当前 Key + 会话 ID + 基础模型名**；同一会话的后续请求固定使用一个账号。不同新会话在相同获准账号集合与模型的候选池中轮询，只剩一个候选账号时保持使用它。网页/TUI 的 Key 白名单仍是权限边界，绑定不能扩大权限。
+绑定范围为 **当前 Key + 会话 ID + 基础模型名**；已有绑定优先，不因账号繁忙而切换。新绑定只在当前 Key 获准且可用的账号里选择：先选空闲账号，都在忙时选在途请求最少的账号；在途数相同，优先选未过期且未被淘汰的会话绑定更少的账号；仍相同才按同模型、同候选池轮询。只剩一个候选账号时保持使用它。绑定不能扩大 Key 的白名单权限。
+
+在途数按网关进程及账号统计，覆盖所有经过该进程的模型请求，包含流式响应到传输结束或发生断开错误，重试只占用当前尝试的账号。历史绑定数按账号汇总各 Key 和模型，是近期使用的近似值，不代表并发、令牌或额度消耗；重启保留有效绑定，但不继承旧进程的在途请求。
 
 会话识别参考[官方 CPA 会话实现](https://github.com/router-for-me/CLIProxyAPI/blob/main/sdk/cliproxy/session/identity.go)，依次使用 `X-Claude-Code-Session-Id`、`Session-Id`、`X-Http-Session-Id`、`X-Session-ID`，再读取 Claude Code 的 `metadata.user_id` JSON 内 `session_id`、旧 `_session_…` 后缀或 `metadata.session_id`。标识必须可打印且不超过 256 字符；同一会话应保持同一标识，客户端不要每轮生成新 ID。
 
