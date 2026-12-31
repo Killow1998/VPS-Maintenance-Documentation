@@ -365,6 +365,7 @@ class QuotaActions:
             if saved:
                 self._cancel_preflight(account_id, operation, legacy_raw, replay=True)
                 return (saved, False) if include_fresh else saved
+            obs.require_quota_authorized(entry, source)
             obs.migrate_known_backoffs(entries)
             body = obs.query_quota(source["auth_index"], account_id)
             if not isinstance(body, dict):

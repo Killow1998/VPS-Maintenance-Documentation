@@ -107,6 +107,17 @@ class QuotaError(ValueError):
         self.reason, self.status, self.retry_after = reason, status, retry_after
 
 
+def quota_requires_sign_in(source):
+    if source.get("requires_sign_in") is True:
+        return True
+    messages = [source.get("status_message")]
+    error = source.get("refresh_error")
+    if isinstance(error, dict):
+        messages.extend((error.get("code"), error.get("message")))
+    return any(isinstance(message, str) and re.search(r"\binvalid[ _-]grant\b", message, re.IGNORECASE)
+               for message in messages)
+
+
 def retry_after_seconds(value):
     if not isinstance(value, (str, int)) or isinstance(value, bool):
         return None
@@ -658,6 +669,10 @@ class Observer:
         if retry_at and dt.datetime.fromisoformat(retry_at) > dt.datetime.now(UTC):
             raise QuotaError("quota_backoff")
 
+    def require_quota_authorized(self, entry, source):
+        if source is not entry and quota_requires_sign_in(source):
+            raise QuotaError("quota_reauthorization_required")
+
     def remember_backoff(self, source_index, status, retry_after):
         if status == 429 or retry_after:
             delay = max(120 if status == 429 else 1, retry_after or 0)
@@ -797,8 +812,10 @@ class Observer:
                     item["source_identity"] = self.store.digest("quota-source:" + str(source_index))
                     item['source_verified'] = True
                     item['binding_name'], item['binding_revision'] = self.binding_fingerprints(entry.get('name'))
-                    message = str(source.get("status_message") or "")
-                    if source.get("requires_sign_in") is True or re.search(r"\binvalid[ _-]grant\b", message, re.IGNORECASE):
+                    needs_sign_in = quota_requires_sign_in(source)
+                    separate_source = source is not entry
+                    query_suspended = separate_source and needs_sign_in
+                    if needs_sign_in:
                         item["quota_auth_status"] = "reauthorize"
                     same_binding = (old.get('source_verified') is True and
                                     old.get('source_identity') == item['source_identity'] and
@@ -821,18 +838,22 @@ class Observer:
                     current_time = dt.datetime.now(UTC)
                     shared_sample = (source_index == index and same_binding and same_principal and
                                      bool(cached_display.get("windows") and cached_display.get("as_of")))
-                    wait_for_poll = (same_binding and (same_source or shared_sample or interval > base_interval) and
+                    recovered = separate_source and old.get("quota_auth_status") == "reauthorize" and not needs_sign_in
+                    wait_for_poll = (not recovered and same_binding and (same_source or shared_sample or interval > base_interval) and
                                      next_poll and dt.datetime.fromisoformat(next_poll) > current_time)
                     cached_fields = ("status", "reason", "resets", "routing", "stale")
                     if retry_at and dt.datetime.fromisoformat(retry_at) > current_time:
                         item.update(cached_display)
-                        if same_source:
+                        if same_source and not query_suspended:
                             item.update({k: old[k] for k in cached_fields if k in old})
                         item.update(status="unavailable", stale=True,
                                     reason="upstream_http_429" if same_binding and old.get("reason") == "upstream_http_429" else "quota_backoff")
                         item["retry_at"] = retry_at
-                        if same_binding and old.get("next_poll_at"):
+                        if same_binding and not query_suspended and old.get("next_poll_at"):
                             item["next_poll_at"] = old["next_poll_at"]
+                    elif query_suspended:
+                        item.update(cached_display)
+                        item.update(status="unavailable", reason="quota_reauthorization_required", stale=True)
                     elif wait_for_poll:
                         item.update(cached_display)
                         if same_source:
@@ -944,12 +965,15 @@ class Observer:
             binding_revision = account.pop('binding_revision', None)
             binding_verified = bool(binding_name and binding_revision and
                                     current_bindings.get(binding_name, default_binding) == binding_revision)
+            binding_changed = bool(binding_name and binding_revision and not binding_verified)
             source_identity = self.store.meta("quota_account_source:" + account["id"]) or snapshot_source
             retry_at = account.get("retry_at") if not snapshot_source or snapshot_source == source_identity else None
+            if binding_changed:
+                source_identity = retry_at = None
             if not snapshot_source or not source_verified or not binding_verified or source_identity and snapshot_source != source_identity:
                 reason = ((account.get('reason') or 'quota_source_unverified') if not snapshot_source or not source_verified or not binding_verified
                           else 'quota_source_changed')
-                if reason == "quota_awaiting_sample":
+                if binding_changed or reason in ("quota_awaiting_sample", "quota_reauthorization_required"):
                     reason = "quota_source_unverified"
                 account.update(windows={}, stale=True, status="unavailable", reason=reason, as_of=None)
                 unverified_active = unverified_active or account.get('enabled', False)
@@ -971,6 +995,11 @@ class Observer:
                 account.update(retry_at=retry_at, stale=True, status="unavailable",
                                reason=account.get("reason") if account.get("reason") == "upstream_http_429" else "quota_backoff")
                 backoff_active = backoff_active or account.get("enabled", False)
+            else:
+                account.pop("retry_at", None)
+                if account.get("reason") in ("upstream_http_429", "quota_backoff"):
+                    account["reason"] = ("quota_reauthorization_required" if account.get("quota_auth_status") == "reauthorize"
+                                         else "quota_awaiting_sample")
             account["windows"].update(account.pop("unknown_windows", {}))
             if not admin:
                 account.pop("resets", None)

@@ -483,8 +483,6 @@ class APITests(unittest.TestCase):
         self.observer.refresh_quota()
         fresh = self.observer.quota_response()["accounts"]
 
-        shared["status_message"] = "OAuth: INVALID_GRANT: private provider diagnostic"
-        helper["requires_sign_in"] = True
         original = backend.quota
         def quota(index):
             if index in {"shared-index", "quota-index"}:
@@ -493,6 +491,14 @@ class APITests(unittest.TestCase):
             return original(index)
         backend.quota = quota
         self.observer.refresh_quota()
+        limited = self.observer.quota_response()["accounts"]
+
+        shared["status_message"] = "OAuth: INVALID_GRANT: private provider diagnostic"
+        helper["requires_sign_in"] = True
+        backend.calls.clear()
+        self.observer.refresh_quota()
+        self.assertEqual(backend.calls, ["healthy-index"])
+        self.assertEqual(backend.refreshes, [])
         code, public = self.get("/v1/quota", "test-key-a")
         self.assertEqual(code, 200)
         self.assertEqual(public["accounts_total"], 3)
@@ -504,7 +510,7 @@ class APITests(unittest.TestCase):
             self.assertTrue(accounts[index]["stale"])
             self.assertEqual(accounts[index]["windows"], fresh[index]["windows"])
             self.assertEqual(accounts[index]["as_of"], fresh[index]["as_of"])
-            self.assertTrue(accounts[index]["retry_at"])
+            self.assertEqual(accounts[index]["retry_at"], limited[index]["retry_at"])
         self.assertNotIn("quota_auth_status", accounts[1])
         self.assertNotIn("reason", accounts[1])
         for private in ("private provider diagnostic", "quota.json", "quota-index", "owner@example.invalid"):
@@ -522,15 +528,112 @@ class APITests(unittest.TestCase):
             for field in ("windows", "as_of", "reason", "retry_at"):
                 self.assertEqual(recovered[field], accounts[index][field])
 
+    def test_helper_stays_suspended_past_429_until_inventory_recovers(self):
+        backend = self.paired_backend()
+        main, helper = backend.accounts()
+        inventory_reads = []
+        def accounts():
+            inventory_reads.append(True)
+            return [main, helper]
+        backend.accounts = accounts
+        self.observer.refresh_quota()
+        fresh = self.observer.quota_response()["accounts"][0]
+        original = backend.quota
+
+        def limited(index):
+            backend.calls.append(index)
+            raise QuotaError("upstream_http_429", 429, 3600)
+
+        backend.quota = limited
+        self.observer.refresh_quota()
+        deadline = self.observer.quota_response()["accounts"][0]["retry_at"]
+        helper.update(refresh_error={"code": "invalid_grant", "message": "private provider diagnostic"}, updated_at="broken")
+        restarted = Observer(self.observer.config)
+        restarted.backend = backend
+        backend.calls.clear()
+        inventory_reads.clear()
+        restarted.refresh_quota(scheduled=True)
+        active = restarted.quota_response()["accounts"][0]
+        self.assertEqual(active["quota_auth_status"], "reauthorize")
+        self.assertEqual(active["reason"], "upstream_http_429")
+        self.assertEqual(active["retry_at"], deadline)
+
+        expired = "2000-01-01T00:00:00+00:00"
+        snapshot = json.loads(restarted.store.meta("quota_snapshot"))
+        snapshot["accounts"][0]["retry_at"] = expired
+        restarted.store.meta("quota_snapshot", json.dumps(snapshot))
+        restarted.store.meta("quota_backoff:" + restarted.store.digest("quota-source:quota-index"), expired)
+        elapsed = restarted.quota_response()["accounts"][0]
+        self.assertEqual(elapsed["reason"], "quota_reauthorization_required")
+        self.assertNotIn("retry_at", elapsed)
+        restarted.refresh_quota(scheduled=True)
+        restarted.quota_last_attempt = 0
+        manual = restarted.quota_control({"action": "refresh"})
+        self.assertEqual(manual["status"], "unavailable")
+        paused = manual["snapshot"]["accounts"][0]
+        self.assertEqual(paused["reason"], "quota_reauthorization_required")
+        self.assertEqual(paused["quota_auth_status"], "reauthorize")
+        self.assertEqual(paused["windows"], fresh["windows"])
+        self.assertEqual(paused["as_of"], fresh["as_of"])
+        self.assertTrue(paused["stale"])
+        self.assertTrue(paused["enabled"])
+        self.assertNotIn("retry_at", paused)
+        self.assertNotIn("next_poll_at", paused)
+        self.assertNotIn("private provider diagnostic", json.dumps(manual))
+        self.assertEqual(len(inventory_reads), 3)
+        self.assertEqual(backend.calls, [])
+        self.assertEqual(backend.refreshes, [])
+
+        helper.pop("refresh_error")
+        backend.quota = original
+        restarted.refresh_quota(scheduled=True)
+        resumed = restarted.quota_response()["accounts"][0]
+        self.assertFalse(resumed["stale"])
+        self.assertNotIn("quota_auth_status", resumed)
+        self.assertGreater(resumed["as_of"], fresh["as_of"])
+        self.assertEqual(backend.calls, ["quota-index"])
+        self.assertEqual(len(inventory_reads), 4)
+        self.assertTrue(helper["disabled"])
+
+    def test_redemption_checks_current_helper_authorization_before_upstream_requests(self):
+        backend = self.paired_backend()
+        main, helper = backend.accounts()
+        backend.accounts = lambda: [main, helper]
+        self.observer.refresh_quota()
+        account = self.observer.quota_response()["accounts"][0]["id"]
+        helper["status_message"] = "OAuth: invalid grant (test diagnostic)"
+        backend.calls.clear()
+        self.assertNotIn("quota_auth_status", self.observer.quota_response()["accounts"][0])
+        with patch.object(backend, "request", create=True) as upstream:
+            with self.assertRaisesRegex(QuotaError, "quota_reauthorization_required"):
+                self.observer.quota_control({"action": "redeem", "account_id": account, "grant_id": "test-grant",
+                                             "operation_id": "test-operation"})
+            upstream.assert_not_called()
+        self.assertEqual(backend.calls, [])
+        self.assertEqual(backend.refreshes, [])
+        self.assertFalse(self.observer.quota_response(admin=True)["accounts"][0]["reset_pending"])
+
     def test_quota_rebinding_does_not_expose_diagnosis_of_the_old_source(self):
         backend = self.paired_backend()
         main, helper = backend.accounts()
-        helper["requires_sign_in"] = True
         backend.accounts = lambda: [main, helper]
         self.observer.refresh_quota()
-        self.assertEqual(self.observer.quota_response()["accounts"][0]["quota_auth_status"], "reauthorize")
+        helper["requires_sign_in"] = True
+        backend.calls.clear()
+        self.observer.refresh_quota(scheduled=True)
+        self.assertEqual(backend.calls, [])
+        old = self.observer.quota_response()["accounts"][0]
+        self.assertEqual(old["quota_auth_status"], "reauthorize")
+        self.assertTrue(old["windows"])
+        self.observer.store.quota_backoff("quota-index", retry_at_after(3600))
+        self.assertIn("retry_at", self.observer.quota_response()["accounts"][0])
         self.observer.config["quota_bindings"]["main.json"]["credential"] = "other.json"
-        self.assertNotIn("quota_auth_status", self.observer.quota_response()["accounts"][0])
+        rebound = self.observer.quota_response()["accounts"][0]
+        self.assertNotIn("quota_auth_status", rebound)
+        self.assertNotIn("retry_at", rebound)
+        self.assertEqual(rebound["reason"], "quota_source_unverified")
+        self.assertEqual(rebound["windows"], {})
+        self.assertIsNone(rebound["as_of"])
 
     def test_wrong_quota_identity_never_queries_or_reuses_other_account_data(self):
         backend = self.paired_backend()
@@ -547,7 +650,6 @@ class APITests(unittest.TestCase):
     def test_expired_quota_source_refreshes_once_without_enabling_it(self):
         backend = self.paired_backend()
         main, helper = backend.accounts()
-        helper["status_message"] = "invalid grant"
         backend.accounts = lambda: [main, helper]
         original = FakeBackend().quota
         def quota(index):
